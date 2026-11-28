@@ -1,0 +1,6 @@
+pandas>=2.2
+numpy>=1.26
+yfinance>=1.6
+ib_async>=2.1
+streamlit>=1.40
+pytest>=8
