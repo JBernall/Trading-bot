@@ -1,0 +1,175 @@
+"""Owner: branch validation-dashboard. Phase 2 validation: benchmarks, walk-forward, robustness."""
+import argparse
+import dataclasses
+import itertools
+import os
+
+import numpy as np
+import pandas as pd
+
+from bot import backtest, config
+from bot.config import Params
+from bot.contracts import TRADE_COLS
+from bot.metrics import compute_stats, max_drawdown
+
+DEFAULT_GRID = {"cmf_min": [0.05, 0.10, 0.15], "adx_min": [14.0, 20.0], "stop_k": [1.5, 2.0]}  # 12 combos
+
+
+def _closes(frames):
+    return pd.DataFrame({t: f["close"] for t, f in frames.items()}).sort_index()
+
+
+def benchmarks(frames, start=None, end=None, capital=config.INITIAL_CAPITAL) -> dict:
+    """Equal-weight buy&hold and 12m time-series momentum, monthly rebalance, close prices only."""
+    full = _closes(frames)
+    rets = full.pct_change(fill_method=None).loc[start:end]
+    sigs = {"buy_hold": full.shift(1).notna(), "tsmom": full.pct_change(252, fill_method=None).shift(1) > 0}
+    first = ~pd.Series(rets.index.to_period("M"), index=rets.index).duplicated().to_numpy()
+    out = {}
+    for name, sig in sigs.items():
+        sig = sig.loc[rets.index]
+        w = sig.astype(float).where(np.repeat(first[:, None], sig.shape[1], axis=1)).ffill().fillna(0.0)
+        w = w.div(w.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
+        # ponytail: target weights held within the month (daily rebalance to target), not drifting
+        port = (w * rets.fillna(0.0)).sum(axis=1)
+        if len(port):
+            port.iloc[0] = 0.0
+        out[name] = capital * (1 + port).cumprod()
+    return out
+
+
+def _grid(grid):
+    return [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
+
+
+def _day(ts):
+    return str(ts.date())
+
+
+def walk_forward(frames, p: Params, grid=None, train_years=4, test_years=1, objective="sharpe",
+                 capital=config.INITIAL_CAPITAL):
+    """Rolling train/test. Returns (oos_equity, oos_trades, chosen) with chosen = [(test_start, params dict)]."""
+    grid = DEFAULT_GRID if grid is None else grid
+    idx = _closes(frames).index
+    t0, last = idx[0], idx[-1]
+    rets, trades, chosen = [], [], []
+    while True:
+        tr_end = t0 + pd.DateOffset(years=train_years)
+        te_end = tr_end + pd.DateOffset(years=test_years)
+        if tr_end >= last:
+            break
+        best, best_score = None, -np.inf
+        for combo in _grid(grid):
+            r = backtest.run_backtest(frames, dataclasses.replace(p, **combo), _day(t0), _day(tr_end - pd.Timedelta(days=1)))
+            score = compute_stats(r.equity, r.trades)[objective]
+            if best is None or score > best_score:
+                best, best_score = combo, score
+        res = backtest.run_backtest(frames, dataclasses.replace(p, **best), _day(tr_end), _day(te_end - pd.Timedelta(days=1)))
+        rets.append(res.equity.pct_change().fillna(0.0))
+        trades.append(res.trades)
+        chosen.append((_day(tr_end), best))
+        t0 = t0 + pd.DateOffset(years=test_years)
+    if not rets:
+        return pd.Series(dtype=float), pd.DataFrame(columns=TRADE_COLS), chosen
+    r = pd.concat(rets)
+    r = r[~r.index.duplicated()]
+    return capital * (1 + r).cumprod(), pd.concat(trades, ignore_index=True), chosen
+
+
+def sensitivity(frames, p: Params, fields, pct=0.2, start=None, end=None) -> pd.DataFrame:
+    """Stats for base params and each numeric field moved by -pct / +pct (ints rounded, min 1)."""
+    variants = [("base", 0.0, p)]
+    for f in fields:
+        v = getattr(p, f)
+        for m in (-pct, pct):
+            nv = max(1, round(v * (1 + m))) if isinstance(v, int) else v * (1 + m)
+            variants.append((f, m, dataclasses.replace(p, **{f: nv})))
+    rows = []
+    for f, m, q in variants:
+        r = backtest.run_backtest(frames, q, start, end)
+        rows.append({"field": f, "change": m, **compute_stats(r.equity, r.trades)})
+    return pd.DataFrame(rows)
+
+
+def monte_carlo(trades, capital, n=1000, seed=0) -> dict:
+    """Percentiles (5/50/95) of max_dd and final equity over shuffled trade-pnl order."""
+    pnl = trades["pnl"].astype(float).to_numpy() if len(trades) else np.zeros(1)
+    rng = np.random.default_rng(seed)
+    dds, finals = np.empty(n), np.empty(n)
+    for i in range(n):
+        eq = np.concatenate([[capital], capital + np.cumsum(rng.permutation(pnl))])
+        dds[i] = max_drawdown(pd.Series(eq))
+        finals[i] = eq[-1]
+    q = [5, 50, 95]
+    return {"max_dd": {k: float(v) for k, v in zip(q, np.percentile(dds, q))},
+            "final": {k: float(v) for k, v in zip(q, np.percentile(finals, q))}}
+
+
+def stress_costs(frames, p: Params, mult=2, start=None, end=None):
+    saved = dict(config.COST_PER_SIDE)
+    try:
+        for k in saved:
+            config.COST_PER_SIDE[k] = saved[k] * mult   # mutate in place: backtest may hold a reference
+        return backtest.run_backtest(frames, p, start, end)
+    finally:
+        config.COST_PER_SIDE.update(saved)
+
+
+def _table(stats: dict) -> str:
+    return "```\n" + pd.DataFrame(stats).T.round(3).to_string() + "\n```"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true", help="skip walk-forward and sensitivity")
+    a = ap.parse_args(argv)
+    from bot.data import load_prices
+    from bot.indicators import add_indicators
+    p = Params()
+    frames = {t: add_indicators(df, p) for t, df in load_prices(config.TICKERS, config.START_DATE).items()}
+    os.makedirs("results", exist_ok=True)
+    full = backtest.run_backtest(frames, p)
+    eq = pd.DataFrame({"strategy": full.equity})
+    stats = {"strategy": compute_stats(full.equity, full.trades)}
+    for k, v in benchmarks(frames, _day(full.equity.index[0]), _day(full.equity.index[-1])).items():
+        stats[k] = compute_stats(v, None)
+        eq[k] = v
+    stress = stress_costs(frames, p)
+    stats["costs_x2"] = compute_stats(stress.equity, stress.trades)
+    mc = monte_carlo(full.trades, config.INITIAL_CAPITAL)
+    lines = ["# Validation report", "", "## Full sample", "", _table(stats), "",
+             "## Monte Carlo (trade order shuffled, n=1000, percentiles 5/50/95)", "",
+             f"- max_dd: {mc['max_dd']}", f"- final equity: {mc['final']}", ""]
+    checks = {}
+    if not a.quick:
+        oos_eq, oos_tr, chosen = walk_forward(frames, p)
+        oos = {"oos_strategy": compute_stats(oos_eq, oos_tr)}
+        if len(oos_eq):
+            for k, v in benchmarks(frames, _day(oos_eq.index[0]), _day(oos_eq.index[-1])).items():
+                oos["oos_" + k] = compute_stats(v, None)
+        sens = sensitivity(frames, p, ["cmf_min", "adx_min", "stop_k", "tp1_k", "ema_slow", "trend_window"])
+        s = oos["oos_strategy"]
+        base = sens["sharpe"].iloc[0]
+        checks = {
+            "OOS Sharpe >= 0.8": s["sharpe"] >= 0.8,
+            ">= 200 OOS trades": s["n_trades"] >= 200,
+            "Beats buy&hold OOS (Sharpe)": s["sharpe"] > oos.get("oos_buy_hold", {}).get("sharpe", np.inf),
+            "Beats TSMOM OOS (Sharpe)": s["sharpe"] > oos.get("oos_tsmom", {}).get("sharpe", np.inf),
+            "Stable under ±20% (every Sharpe > 0 and >= 50% of base)":
+                bool((sens["sharpe"] > 0).all() and (sens["sharpe"] >= 0.5 * base).all()),
+        }
+        eq["oos_strategy"] = oos_eq
+        lines += ["## Walk-forward OOS", "", _table(oos), "", "Chosen params per test window:", "",
+                  *[f"- {d}: {c}" for d, c in chosen], "", "## Sensitivity (±20%)", "",
+                  "```", sens.round(3).to_string(), "```", ""]
+    lines += ["## Phase 1-2 criteria", ""]
+    lines += [f"- {'PASS' if ok else 'FAIL'}: {k}" for k, ok in checks.items()] or ["- skipped (--quick)"]
+    with open("results/report.md", "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    eq.to_csv("results/equity.csv", index_label="date")
+    full.trades.to_csv("results/trades.csv", index=False)
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
