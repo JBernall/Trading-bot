@@ -19,7 +19,7 @@ with bt:
         st.info("No backtest results yet. Run: python -m bot.validation --quick")
     if os.path.exists("results/trades.csv"):
         st.subheader("Trades")
-        st.dataframe(pd.read_csv("results/trades.csv"), use_container_width=True)
+        st.dataframe(pd.read_csv("results/trades.csv"), width="stretch")
     if os.path.exists("results/report.md"):
         with st.expander("Report", expanded=True):
             st.markdown(open("results/report.md").read())
@@ -47,5 +47,5 @@ with live:
                            ("Decisions", "SELECT * FROM decisions ORDER BY id DESC LIMIT 200"),
                            ("Events", "SELECT * FROM events ORDER BY id DESC LIMIT 100")]:
             st.subheader(title)
-            st.dataframe(q(sql), use_container_width=True)
+            st.dataframe(q(sql), width="stretch")
         con.close()
