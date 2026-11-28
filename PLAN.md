@@ -141,3 +141,23 @@ Si la Fase 1 muestra que Mark 3 no bate a un momentum simple, esa es la respuest
 - Frameworks de backtesting en 2026: https://itjob.work/blog/python-backtesting-tools-review
 - Alpaca Europa: https://alpaca.markets/eu
 - Oro y petróleo, noviembre 2026: https://discoveryalert.com/analysis/gold-silver-oil-outlook-rate-hike-november-2026/ y https://tradingeconomics.com/commodity/crude-oil (resultados de búsqueda)
+
+## 10. Estado (2026-11-28)
+
+Construido (60 tests): datos + indicadores, motor Mark 3 (`bot/signals.py` = única función de decisión, compartida con live), backtest pesimista, validación (walk-forward, sensibilidad, Monte Carlo, costes ×2), panel Streamlit, capa live IBKR (paper por defecto, kill switch, reconciliación, idempotencia, modo UCITS). Informe completo: `results/report.md`.
+
+**Resultado Fase 1–2 (2007–2026, fuera de muestra 2011–2026): NO PASA.**
+
+| | CAGR | Vol | Sharpe | Max DD |
+|---|---|---|---|---|
+| Mark 3 walk-forward OOS | 2,5 % | 4,5 % | 0,56 | −10,2 % |
+| Comprar y mantener (OOS) | 9,0 % | 13,4 % | 0,71 | −29,0 % |
+| Momentum 12 m (OOS) | 11,7 % | 14,1 % | 0,85 | −28,2 % |
+
+Criterios: Sharpe ≥ 0,8 ✗ · ≥200 operaciones ✓ (722) · bate referencias ✗ · estable ±20 % ✓.
+
+Lectura: sin look-ahead y contabilidad cuadrada (revisión Opus). El walk-forward eligió casi siempre "sin take-profit" y stop ancho: el sistema mejora cuando deja correr ganancias. Exposición media muy baja (~16 % del capital): los filtros vetan casi todo. Con estos números, 50 % anual exigiría apalancar ×10+ un Sharpe de 0,56: inviable.
+
+Siguiente paso recomendado (§7 "simplificar, no añadir"): versión reducida (tendencia + stop ancho, sin TP1, menos filtros, más exposición) y re-validar contra momentum 12 m. Paper trading en IBKR solo con una variante que pase la Fase 2.
+
+Pendiente de verificar en cuenta paper IBKR: tickers UCITS (`docs/research.md`), divisa base, suscripciones de datos LSE/Xetra.
