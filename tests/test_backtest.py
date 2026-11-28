@@ -58,10 +58,33 @@ def test_no_fill_when_low_above_limit(monkeypatch):
 
 
 def test_overnight_rule(monkeypatch):
-    # day 2: low 95.5 within 1% of stop 95, body 3% > 0.8 * 1% -> stop assumed hit
+    # big down body with low near stop but NO gap: no longer a stop-out
     rows = [(100,) * 4, (101, 102, 99, 100), (99, 100, 95.5, 96)]
-    assert list(run(monkeypatch, rows, Params(overnight_rule=True)).trades.reason) == ["stop"]
+    assert run(monkeypatch, rows, Params(overnight_rule=True)).trades.empty
+    # gap down 4% (> 0.8 * 1%), open 95.8 within 1% of stop 95 -> filled at open
+    rows = [(100,) * 4, (101, 102, 99, 100), (95.8, 97, 95.5, 96.5)]
+    (t,) = run(monkeypatch, rows, Params(overnight_rule=True)).trades.itertuples()
+    assert (t.reason, t.exit_price) == ("stop", 95.8)
     assert run(monkeypatch, rows, P).trades.empty
+
+
+def test_stops_rescaled_from_fill(monkeypatch):
+    r = run(monkeypatch, [(100,) * 4, (90, 91, 89, 90), (90, 90, 85, 86)])   # fill at open 90 < limit 100
+    (t,) = r.trades.itertuples()
+    assert t.entry_price == 90 and abs(t.exit_price - 95 * 0.9) < 1e-9
+
+
+def test_friday_entry_fills_monday_with_weekend_dates(monkeypatch):
+    etf = bars([(100,) * 4] * 5)                                  # Tue 2024-01-02 .. Mon 2024-01-08
+    fri = pd.Timestamp("2024-01-05")
+    btc = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0, "atr_pct": 0.01},
+                       index=pd.date_range("2024-01-02", "2024-01-08"))
+    monkeypatch.setattr(bt, "plan_day", lambda fr, d, *a: DayPlan(
+        d, "conservative", entries=[Entry("GLD", 10, 100, 95, 120)] if d == fri else []))
+    r = bt.run_backtest({"GLD": etf, "BTC-USD": btc}, P, initial_capital=10_000)
+    assert r.equity.index.size == 7
+    pos_day = r.equity.attrs["gross_exposure"]
+    assert pos_day.loc["2024-01-08"] > 0 and pos_day.loc[:"2024-01-07"].eq(0).all()
 
 
 def test_end_to_end_runs_with_real_plan_day():

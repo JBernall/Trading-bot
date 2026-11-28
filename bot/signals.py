@@ -124,7 +124,8 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
 
     # ---- exits / trailing updates on held positions ----
     bench = fr.get(BENCHMARK)
-    emergency = bench is not None and bench.index[-1] == date and bench.ret.iloc[-1] <= -p.emergency_drop
+    # last available benchmark bar (an ETF-closed date still sees Friday's drop; blocks weekend entries)
+    emergency = bench is not None and bench.ret.iloc[-1] <= -p.emergency_drop
     r_held = _rets(fr, held_t, p.corr_window)
     for t in held_t:
         if emergency:
@@ -171,9 +172,19 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
     cands.sort(key=lambda c: (-c[1], c[2], c[0]))
     k, sum_ck = len(cands), sum(c[1] for c in cands)
     budget = cash * p.capitalization
+    accepted = []
     expo = {t: held[t].qty * fr[t].close.iloc[-1] for t in port}       # notional exposure
     atrp = {t: fr[t].atr_pct.iloc[-1] for t in port}
     for t, ck, corr in cands:
+        if accepted:  # rules 5/8 also vs same-day candidates already accepted
+            grp = port + accepted
+            r = _rets(fr, grp + [t], p.corr_window)
+            if _corr_with(r, t, grp) > p.corr_max_asset:
+                plan.vetoes[t] = "corr_asset"
+                continue
+            if _avg_pair_corr(r) > p.corr_max_portfolio:
+                plan.vetoes[t] = "corr_portfolio"
+                continue
         last = fr[t].iloc[-1]
         base = last.close if p.buy_base == "prev_close" else last.low
         kk = p.k_strong if last.adx > 30 else p.k_mid if last.adx > 23.5 else p.k_weak
@@ -204,4 +215,5 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
             continue
         plan.entries.append(Entry(t, notional / limit, limit, stop, tp, lev, ck))
         expo[t], atrp[t] = notional, last.atr_pct
+        accepted.append(t)
     return plan

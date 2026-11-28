@@ -24,7 +24,10 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: Params, start: str | None =
     last_close: dict[str, float] = {}
     pos: dict[str, Position] = {}
     entry_cost: dict[str, float] = {}       # per-unit entry cost of the open position
-    trades, equity, plans, plan, prev_d = [], {}, [], None, None
+    last_atr: dict[str, float] = {}
+    last_day: dict[str, pd.Timestamp] = {}
+    pend_entries, pend_exits = {}, {}       # per ticker, persist until that ticker's next bar
+    trades, equity, gross, plans, plan, prev_d = [], {}, {}, [], None, None
 
     def close(t, qty, price, d, reason):
         nonlocal cash
@@ -44,40 +47,44 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: Params, start: str | None =
                 if u.ticker in pos:
                     pos[u.ticker].stop = max(pos[u.ticker].stop, u.stop)   # never lower a stop
                     pos[u.ticker].take_profit = u.take_profit
-            for x in plan.exits:                                           # technical exits at open
-                if x.ticker in pos and x.ticker in today:
-                    close(x.ticker, pos[x.ticker].qty, today[x.ticker]["open"], d, x.reason)
-            for e in plan.entries:
-                b = today.get(e.ticker)
-                if b is None or e.ticker in pos or not b["low"] <= e.limit_price:
-                    continue
-                px = min(b["open"], e.limit_price)
-                rate = _cost_rate(e.ticker)
-                qty = min(e.qty, cash / (px / e.leverage + px * rate))      # never spend more than cash
-                if qty <= 0:
-                    continue
-                cash -= qty * px / e.leverage + qty * px * rate
-                pos[e.ticker] = Position(e.ticker, qty, px, d, e.stop, e.take_profit, False, e.leverage)
-                entry_cost[e.ticker] = px * rate
+            pend_exits.update({x.ticker: x for x in plan.exits})
+            pend_entries.update({e.ticker: e for e in plan.entries})
+        for t in [t for t in pend_exits if t in today]:                    # technical exits at open
+            x = pend_exits.pop(t)
+            if t in pos:
+                close(t, pos[t].qty, today[t]["open"], d, x.reason)
+        for t in [t for t in pend_entries if t in today]:                  # valid for one bar of t only
+            e, b = pend_entries.pop(t), today[t]
+            if t in pos or not b["low"] <= e.limit_price:
+                continue
+            px = min(b["open"], e.limit_price)
+            rate = _cost_rate(t)
+            qty = min(e.qty, cash / (px / e.leverage + px * rate))          # never spend more than cash
+            if qty <= 0:
+                continue
+            cash -= qty * px / e.leverage + qty * px * rate
+            sc = px / e.limit_price                                         # levels follow the actual fill
+            pos[t] = Position(t, qty, px, d, e.stop * sc, e.take_profit * sc, False, e.leverage)
+            entry_cost[t] = px * rate
 
         # resting stops / TPs, only for positions filled before today
         for t in list(pos):
             ps, b = pos[t], today.get(t)
             if b is None or ps.entry_date >= d:
                 continue
-            o, h, lo, c, atrp = b["open"], b["high"], b["low"], b["close"], b["atr_pct"]
+            o, h, lo = b["open"], b["high"], b["low"]
             stop_px = None
             if o <= ps.stop:
                 stop_px = o                       # gap through the stop
             elif lo <= ps.stop:
                 stop_px = ps.stop
-            elif p.overnight_rule and atrp == atrp:
-                # Mark 3 §5 overnight discount, interpreted: a large body |close-open|/close
-                # (> overnight_k*ATR%, weekend factor on Mondays) means the path is uncertain;
-                # if the low also came within one ATR% of the stop, assume the stop traded.
-                kk = p.overnight_k_weekend if d.weekday() == 0 else p.overnight_k
-                if abs(c - o) / c > kk * atrp and lo <= ps.stop * (1 + atrp):
-                    stop_px = ps.stop
+            elif p.overnight_rule and last_atr.get(t, float("nan")) == last_atr.get(t, float("nan")):
+                # Mark 3 §5 overnight gap: open gapped DOWN vs previous close by > k*ATR%
+                # (weekend factor after a weekend) and sits within one ATR% of the stop -> fill at open.
+                atrp, pc = last_atr[t], last_close[t]
+                kk = p.overnight_k_weekend if (d - last_day[t]).days > 1 else p.overnight_k
+                if (pc - o) / pc > kk * atrp and o <= ps.stop * (1 + atrp):
+                    stop_px = o
             if stop_px is not None:               # stop beats TP on the same bar
                 close(t, ps.qty, stop_px, d, "stop")
                 continue
@@ -93,15 +100,18 @@ def run_backtest(frames: dict[str, pd.DataFrame], p: Params, start: str | None =
         # financing on the borrowed part of leveraged positions, per calendar day
         days = (d - prev_d).days if prev_d is not None else 0
         for t, b in today.items():
-            last_close[t] = b["close"]
+            last_close[t], last_atr[t], last_day[t] = b["close"], b["atr_pct"], d
         for t, ps in pos.items():
             if ps.leverage > 1 and days:
                 cash -= ps.qty * last_close[t] * (ps.leverage - 1) / ps.leverage * FINANCING_ANNUAL / 365 * days
         eq = cash + sum(ps.qty * ps.entry_price / ps.leverage + (last_close[t] - ps.entry_price) * ps.qty
                         for t, ps in pos.items())
         equity[d] = eq
+        gross[d] = sum(ps.qty * last_close[t] for t, ps in pos.items()) / eq if eq > 0 else 0.0
         plan = plan_day(frames, d, list(pos.values()), eq, cash, p)
         plans.append(plan)
         prev_d = d
 
-    return Result(pd.Series(equity, dtype=float), pd.DataFrame(trades, columns=TRADE_COLS), plans)
+    eq_s = pd.Series(equity, dtype=float)
+    eq_s.attrs["gross_exposure"] = pd.Series(gross, dtype=float)   # sum notional / equity per day
+    return Result(eq_s, pd.DataFrame(trades, columns=TRADE_COLS), plans)

@@ -75,3 +75,21 @@ def test_no_lookahead():
     for d in frames["GLD"].index[10::7]:
         cut = {t: f.loc[:d] for t, f in frames.items()}
         assert plan_day(frames, d, pos, 10_000, 9_000, P) == plan_day(cut, d, pos, 10_000, 9_000, P)
+
+
+def test_same_day_candidates_corr_checked_against_each_other():
+    f = frame(n=12, seed=3)
+    p = Params(**{**P.__dict__, "max_per_asset": 0.05})
+    plan = plan_day({"GLD": f, "XLK": f.copy()}, f.index[-1], [], 10_000, 10_000, p)
+    assert [e.ticker for e in plan.entries] == ["GLD"] and plan.vetoes == {"XLK": "corr_asset"}
+
+
+def test_emergency_uses_last_benchmark_bar_on_weekend():
+    spy = frame(seed=1)
+    spy.loc[spy.index[-1], "ret"] = -0.04                      # Friday crash
+    sat = spy.index[-1] + pd.Timedelta(days=1)
+    btc = frame(n=13, seed=2)
+    btc.index = list(spy.index) + [sat]
+    pos = [Position("BTC-USD", 1, 100, spy.index[0], 90, 120)]
+    plan = plan_day({"SPY": spy, "BTC-USD": btc}, sat, pos, 10_000, 9_900, P)
+    assert [x.reason for x in plan.exits] == ["emergency"]
