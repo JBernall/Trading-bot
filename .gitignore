@@ -6,3 +6,4 @@ results/
 *.db
 .env
 .claude/worktrees/
+results_full.log
