@@ -1,0 +1,77 @@
+import numpy as np
+import pandas as pd
+from bot.config import Params
+from bot.contracts import Position
+from bot.signals import plan_day
+
+P = Params(ema_slow=5, trend_window=2, rsi_window=2, exit_trend_window=2, corr_window=5)
+
+
+def frame(n=12, seed=0, **over):
+    """Synthetic uptrend frame that passes every entry rule; override columns via kwargs."""
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range("2024-01-01", periods=n)
+    close = 100 * np.cumprod(1 + 0.002 + 0.005 * rng.standard_normal(n))
+    df = pd.DataFrame({"open": close, "high": close * 1.01, "low": close * 0.99, "close": close,
+                       "volume": 1e7}, index=idx)
+    df["ema_fast"], df["ema_mid"], df["ema_slow"] = close * 0.99, close * 0.97, close * 0.95
+    df["ema_fast_slope"], df["ema_mid_slope"] = 0.1, 0.1
+    df["adx"], df["plus_di"], df["minus_di"] = 35.0, 30.0, 10.0
+    df["cmf"], df["rsi"] = 0.2, 60.0
+    df["atr_pct"] = 0.01
+    df["atr"] = close * 0.01
+    df["hl_avg"] = close * 0.02
+    df["adtv"] = 1e9
+    df["ret"] = df.close.pct_change()
+    for k, v in over.items():
+        df[k] = v
+    return df
+
+
+def test_entry_levels_and_risk_cap():
+    p = Params(**{**P.__dict__, "max_per_asset": 1.0})
+    f = frame()
+    d = f.index[-1]
+    plan = plan_day({"GLD": f}, d, [], 10_000, 10_000, p)
+    (e,) = plan.entries
+    c = f.close.iloc[-1]
+    assert np.isclose(e.limit_price, c - 0.3 * c * 0.02)            # ADX 35 -> k_strong
+    assert np.isclose(e.stop, e.limit_price * (1 - 1.5 * 0.01))
+    assert np.isclose(e.take_profit, e.limit_price * (1 + 2.0 * 0.01))
+    assert (e.limit_price - e.stop) * e.qty <= 0.01 * 10_000 + 1e-9
+    assert np.isclose(e.ck, 0.33 + 0.22 + 0.33)
+
+
+def test_vetoes_recorded():
+    frames = {"GLD": frame(rsi=80.0), "XLK": frame(adtv=1.0), "XLE": frame().iloc[-3:], "XLF": frame(cmf=0.0)}
+    plan = plan_day(frames, frames["GLD"].index[-1], [], 10_000, 10_000, P)
+    assert plan.vetoes == {"GLD": "rsi", "XLK": "adtv", "XLE": "history", "XLF": "trend"}
+    assert plan.entries == []
+
+
+def test_emergency_exit():
+    spy = frame(seed=1)
+    spy.loc[spy.index[-1], "ret"] = -0.04
+    frames = {"SPY": spy, "GLD": frame()}
+    d = spy.index[-1]
+    pos = [Position("GLD", 5, 100, spy.index[0], 90, 120)]
+    plan = plan_day(frames, d, pos, 10_000, 9_500, P)
+    assert [(x.ticker, x.qty, x.reason) for x in plan.exits] == [("GLD", 5, "emergency")]
+    assert plan.entries == []
+
+
+def test_trailing_update_never_lowers_stop():
+    f = frame()
+    pos = [Position("GLD", 5, 100, f.index[0], 1e6, 120, tp1_done=True)]
+    plan = plan_day({"GLD": f}, f.index[-1], pos, 10_000, 9_500, P)
+    (u,) = plan.updates
+    assert u.stop == 1e6 and np.isclose(u.take_profit, f.close.iloc[-1] * 1.02)
+
+
+def test_no_lookahead():
+    frames = {t: frame(n=40, seed=i, adx=20 + 15 * np.random.default_rng(i).random(40))
+              for i, t in enumerate(["GLD", "XLK", "SPY", "TLT"])}
+    pos = [Position("TLT", 3, 100, frames["TLT"].index[0], 90, 120)]
+    for d in frames["GLD"].index[10::7]:
+        cut = {t: f.loc[:d] for t, f in frames.items()}
+        assert plan_day(frames, d, pos, 10_000, 9_000, P) == plan_day(cut, d, pos, 10_000, 9_000, P)
