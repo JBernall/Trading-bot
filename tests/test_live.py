@@ -260,7 +260,7 @@ class FakeIB:
 
 def ibb(ib):
     b = object.__new__(IBBroker)
-    b.ib, b._contracts = ib, {}
+    b.ib, b._contracts, b.ref_prices = ib, {}, {}
     return b
 
 
@@ -285,3 +285,57 @@ def test_ib_base_currency_netliq():
         return SimpleNamespace(tag="NetLiquidation", currency=cur, value=val)
     assert ibb(FakeIB(summary=[v("EUR", "9000"), v("BASE", "9100")])).equity() == 9100
     assert ibb(FakeIB(summary=[v("EUR", "9000")])).equity() == 9000
+
+
+class UcitsIB(FakeIB):
+    def __init__(self, bars=(), positions=()):
+        super().__init__()
+        self.bars, self.pos = list(bars), list(positions)
+
+    def qualifyContracts(self, *cs):
+        for c in cs:
+            c.conId = 7
+
+    def reqHistoricalData(self, *a, **k):
+        return self.bars
+
+    def positions(self):
+        return self.pos
+
+
+def test_ucits_buy_maps_and_scales(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    ib = UcitsIB(bars=[SimpleNamespace(close=50.0)])   # SGLN 50 vs GLD 200 -> ratio 0.25
+    b = ibb(ib)
+    b.ref_prices = {"GLD": 200.0}
+    b.buy_limit("GLD", 10, 200.0, stop=180.0)
+    (c, parent), (_, child) = ib.placed
+    assert c.symbol == "SGLN" and c.exchange == "LSEETF"
+    assert parent.lmtPrice == 50.0 and parent.totalQuantity == 40 and child.auxPrice == 45.0
+
+
+def test_ucits_positions_are_proxy_tickers(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    from ib_async import Stock
+    ib = UcitsIB(bars=[SimpleNamespace(close=50.0)],
+                 positions=[SimpleNamespace(contract=Stock("SGLN", "LSEETF", "USD"), position=40, avgCost=50.0)])
+    b = ibb(ib)
+    b.ref_prices = {"GLD": 200.0}
+    assert b.positions() == {"GLD": 10} and b.avg_costs() == {"GLD": 200.0}
+
+
+def test_ucits_no_price_never_sends(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    ib = UcitsIB(bars=[])
+    b = ibb(ib)
+    b.ref_prices = {"GLD": 200.0}
+    assert b.buy_limit("GLD", 10, 200.0, stop=180.0) is None and b.set_stop("GLD", 10, 180.0) is None
+    assert ib.placed == []
+
+
+def test_ucits_crypto_and_ung_skipped(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    ib = UcitsIB(bars=[SimpleNamespace(close=1.0)])
+    b = ibb(ib)
+    b.ref_prices = {"BTC-USD": 1.0, "UNG": 1.0}
+    assert b.buy_limit("BTC-USD", 1, 1.0) is None and b.sell_market("UNG", 1) is None and ib.placed == []

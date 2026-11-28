@@ -91,6 +91,7 @@ def run(args, broker=None) -> int:
             cash=st.db.execute("SELECT cash FROM equity ORDER BY date DESC LIMIT 1").fetchone()[0]
             if st.equity_history() else config.INITIAL_CAPITAL,
             positions={x.ticker: x.qty for x in positions}, prices=closes)
+    broker.ref_prices = closes   # IBBroker scales proxy-unit prices/qty to UCITS instruments
     try:
         return _trade(args, broker, st, p, frames, positions, last_date)
     finally:

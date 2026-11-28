@@ -49,3 +49,13 @@ MGC 10 oz (~$1.5–2.5k) · MCL 100 bbl (~$0.6–0.9k) · MES $5×idx (~$1.5–2
 
 ## yfinance
 `auto_adjust=True` default; multi-ticker download → MultiIndex (Price, Ticker); batch + cache, back off on YFRateLimitError.
+
+## Going live at IBKR (checklist)
+1. Open an IBKR **paper** account (DU…); run IB Gateway, API enabled, port **4002** (paper). `IB_PORT`, `IB_HOST`, `IB_CLIENT_ID` override.
+2. EU retail: `export IB_UNIVERSE=ucits` (default `us` trades the US proxies, blocked by PRIIPs/KID). UNG/DBA/crypto are skipped.
+3. Verify every row of `UCITS_MAP` in `bot/live/broker.py` with IB contract search in paper: symbol, exchange (LSEETF/IBIS2), currency (USD vs GBP/GBX vs EUR). Fix the map; it is UNVERIFIED.
+4. Market data: subscribe to LSE (UK) and Xetra/IBIS real-time or at least delayed data, else the broker can't price instruments and skips orders.
+5. Cron (Mon–Fri after US close): `30 22 * * 1-5 cd /path/Trading-bot && IB_UNIVERSE=ucits .venv/bin/python -m bot.live.runner --execute >> logs/live.log 2>&1`
+6. Alerts: set `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` (see `bot/live/alerts.py`).
+7. Kill switch: `touch KILL` in the bot's cwd → next run cancels all, closes all, notifies, exits 2. Remove the file to resume.
+8. Known gap: FX ignored in UCITS sizing (instrument ccy ≠ USD); keep sizes small until converted via IB FX rate.
