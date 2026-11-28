@@ -16,7 +16,15 @@ def _d(date):
 class State:
     def __init__(self, path="bot.db"):
         self.db = sqlite3.connect(path)
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);")
+
+    def get_meta(self, key):
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row and row[0]
+
+    def set_meta(self, key, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, str(value)))
 
     def load_positions(self) -> list[Position]:
         rows = self.db.execute("SELECT ticker, qty, entry_price, entry_date, stop, take_profit, tp1_done, leverage FROM positions")

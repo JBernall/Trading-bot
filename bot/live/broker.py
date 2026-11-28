@@ -22,7 +22,7 @@ class IBBroker:
         from ib_async import IB
         self.ib = IB()
         self.ib.connect(host or os.environ.get("IB_HOST", "127.0.0.1"), port or ib_port(),
-                        clientId=int(client_id or os.environ.get("IB_CLIENT_ID", 1)))
+                        clientId=int(client_id if client_id is not None else os.environ.get("IB_CLIENT_ID", 0)))
         self._contracts = {}
 
     def _contract(self, ticker):
@@ -34,14 +34,37 @@ class IBBroker:
             from ib_async import Stock
             c = Stock(**params)
             self.ib.qualifyContracts(c)
+            if not c.conId:
+                notify(f"WARN {ticker} could not be qualified at IB, skipped")
+                return None
             self._contracts[ticker] = c
         return self._contracts[ticker]
 
     def _summary(self, tag):
-        for v in self.ib.accountSummary():
-            if v.tag == tag and v.currency in ("USD", "BASE", ""):
-                return float(v.value)
-        raise RuntimeError(f"{tag} not in account summary")
+        vals = [v for v in self.ib.accountSummary() if v.tag == tag]
+        if not vals:
+            raise RuntimeError(f"{tag} not in account summary")
+        return float(next((v for v in vals if v.currency == "BASE"), vals[0]).value)
+
+    def accounts(self):
+        return self.ib.managedAccounts()
+
+    def _open(self, ticker=None):
+        return [t for t in self.ib.reqAllOpenOrders() if ticker is None or t.contract.symbol == ticker]
+
+    def open_buy_tickers(self):
+        return {t.contract.symbol for t in self._open() if t.order.action == "BUY"}
+
+    def avg_costs(self):
+        return {p.contract.symbol: p.avgCost for p in self.ib.positions() if p.position}
+
+    def stop_fills(self):
+        """ticker -> shares sold today (IB reports the current day's executions)."""
+        out = {}
+        for f in self.ib.fills():
+            if f.execution.side == "SLD":
+                out[f.contract.symbol] = out.get(f.contract.symbol, 0) + f.execution.shares
+        return out
 
     def equity(self):
         return self._summary("NetLiquidation")
@@ -73,22 +96,23 @@ class IBBroker:
         return self.ib.placeOrder(c, MarketOrder("SELL", qty)).order.orderId
 
     def set_stop(self, ticker, qty, stop):
+        """Modify the resting stop in place; place a new one only if none exists."""
         from ib_async import StopOrder
         c = self._contract(ticker)
         if c is None:
             return None
-        for t in self.ib.openTrades():
-            if t.contract.symbol == c.symbol and t.order.orderType == "STP" and t.order.action == "SELL":
-                self.ib.cancelOrder(t.order)
+        for t in self._open(c.symbol):
+            if t.order.orderType == "STP" and t.order.action == "SELL":
+                t.order.auxPrice, t.order.totalQuantity = round(stop, 2), qty
+                return self.ib.placeOrder(t.contract, t.order).order.orderId
         return self.ib.placeOrder(c, StopOrder("SELL", qty, round(stop, 2), tif="GTC")).order.orderId
 
     def cancel_all(self, ticker=None):
         if ticker is None:
             self.ib.reqGlobalCancel()
             return
-        for t in self.ib.openTrades():
-            if t.contract.symbol == ticker:
-                self.ib.cancelOrder(t.order)
+        for t in self._open(ticker):
+            self.ib.cancelOrder(t.order)
 
     def disconnect(self):
         self.ib.disconnect()
@@ -103,6 +127,22 @@ class PaperBroker:
         self.stops: dict[str, tuple[float, float]] = {}
         self.calls: list[tuple] = []
         self._id = 0
+        self.costs: dict[str, float] = {}
+        self.open_buys: set[str] = set()
+        self.fills: dict[str, float] = {}
+        self.accts = ["DU0000000"]
+
+    def accounts(self):
+        return self.accts
+
+    def open_buy_tickers(self):
+        return set(self.open_buys)
+
+    def avg_costs(self):
+        return dict(self.costs)
+
+    def stop_fills(self):
+        return dict(self.fills)
 
     def _next(self, *call):
         self.calls.append(call)
@@ -121,6 +161,7 @@ class PaperBroker:
     def buy_limit(self, ticker, qty, limit, stop=None):
         self.pos[ticker] = self.pos.get(ticker, 0) + qty
         self._cash -= qty * limit
+        self.costs[ticker] = limit
         if stop is not None:
             self.stops[ticker] = (qty, stop)
         return self._next("buy_limit", ticker, qty, limit)
@@ -139,8 +180,10 @@ class PaperBroker:
     def cancel_all(self, ticker=None):
         if ticker is None:
             self.stops.clear()
+            self.open_buys.clear()
         else:
             self.stops.pop(ticker, None)
+            self.open_buys.discard(ticker)
         self._next("cancel_all", ticker)
 
     def disconnect(self):

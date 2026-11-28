@@ -1,9 +1,10 @@
 import sqlite3
+from types import SimpleNamespace
 import pandas as pd
 import pytest
 from bot.contracts import DayPlan, Entry, Exit, Position, StopUpdate
 from bot.live import guard, runner
-from bot.live.broker import PaperBroker
+from bot.live.broker import IBBroker, PaperBroker
 from bot.live.state import State
 
 DATES = pd.bdate_range("2026-01-01", periods=5)
@@ -43,6 +44,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.config, "TICKERS", ["SPY", "GLD", "XLK"])
     monkeypatch.setattr(runner.data, "load_prices", lambda tickers, start, *a, **k: {t: frame() for t in tickers})
     monkeypatch.setattr(runner.indicators, "add_indicators", lambda df, p: df)
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-07 17:00", tz="America/New_York"))
     plan = DayPlan(DATES[-1], "aggressive", entries=[Entry("SPY", 10, 99.0, 95.0, 110.0)],
                    exits=[Exit("GLD", 5, "trend")], updates=[StopUpdate("XLK", 97.0, 120.0)])
     monkeypatch.setattr(runner.signals, "plan_day", lambda *a: plan)
@@ -74,9 +76,9 @@ def test_runner_tp1(setup, monkeypatch):
                         {t: frame(high=250.0 if t == "XLK" else 101.0) for t in tickers})
     monkeypatch.setattr(runner.signals, "plan_day", lambda *a: DayPlan(DATES[-1], "aggressive"))
     assert runner.main(["--execute", "--db", db], broker=broker) == 0
-    assert ("sell_market", "XLK", 1.5) in broker.calls and ("set_stop", "XLK", 1.5, 90) in broker.calls
+    assert ("sell_market", "XLK", 1) in broker.calls and ("set_stop", "XLK", 2, 90) in broker.calls
     row = sqlite3.connect(db).execute("SELECT qty, stop, tp1_done FROM positions WHERE ticker='XLK'").fetchone()
-    assert row == (1.5, 90.0, 1)
+    assert row == (2, 90.0, 1)
 
 
 def test_runner_reconcile_mismatch_stops(setup):
@@ -96,7 +98,11 @@ def test_kill_file(setup, tmp_path):
 def test_dry_run_does_not_persist(setup):
     db, _ = setup
     assert runner.main(["--db", db]) == 0
-    assert dict(sqlite3.connect(db).execute("SELECT ticker, qty FROM positions")) == {"GLD": 5, "XLK": 3}
+    con = sqlite3.connect(db)
+    assert dict(con.execute("SELECT ticker, qty FROM positions")) == {"GLD": 5, "XLK": 3}
+    assert con.execute("SELECT COUNT(*) FROM equity").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] > 0
 
 
 def test_refuse_execute_on_live_port(monkeypatch, setup):
@@ -104,3 +110,178 @@ def test_refuse_execute_on_live_port(monkeypatch, setup):
     monkeypatch.setenv("IB_PORT", "4001")
     assert runner.main(["--execute", "--db", db], broker=broker) == 4
     assert broker.calls == []
+
+
+def ex(db, broker):
+    return runner.main(["--execute", "--db", db], broker=broker)
+
+
+def test_stale_data_aborts(setup, monkeypatch):
+    db, broker = setup
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-08 17:00", tz="America/New_York"))
+    assert ex(db, broker) == 5 and broker.calls == []
+
+
+def test_crypto_weekend_bars_ignored(setup, monkeypatch):
+    db, broker = setup
+    btc = pd.DataFrame({c: 1.0 for c in ["open", "high", "low", "close", "volume"]},
+                       index=pd.date_range("2026-01-01", "2026-01-08"))
+    monkeypatch.setattr(runner.config, "TICKERS", ["SPY", "GLD", "XLK", "BTC-USD"])
+    monkeypatch.setattr(runner.data, "load_prices", lambda tickers, start, *a, **k:
+                        {t: btc if t == "BTC-USD" else frame() for t in tickers})
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-08 17:00", tz="America/New_York"))
+    assert ex(db, broker) == 5   # BTC's Jan 8 bar must not mask stale stock data
+
+
+def test_force_refresh_and_weekend(setup, monkeypatch):
+    db, broker = setup
+    seen = {}
+    monkeypatch.setattr(runner.data, "load_prices",
+                        lambda tickers, start, *a, **k: seen.update(k) or {t: frame() for t in tickers})
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-10 17:00", tz="America/New_York"))  # Saturday
+    assert ex(db, broker) == 0 and broker.calls == [] and seen.get("force_refresh") is True
+
+
+def test_expected_session_and_fill_day():
+    def ny(s):
+        return pd.Timestamp(s, tz="America/New_York")
+    assert runner.expected_session(ny("2026-01-07 17:00")) == pd.Timestamp("2026-01-07")
+    assert runner.expected_session(ny("2026-01-07 10:00")) == pd.Timestamp("2026-01-06")
+    assert runner.expected_session(ny("2026-01-01 17:00")) is None             # New Year holiday
+    assert pd.Timestamp("2026-07-02") + runner.SESSION == pd.Timestamp("2026-07-06")   # Jul 3 observed
+
+
+def test_idempotent_rerun(setup):
+    db, broker = setup
+    assert ex(db, broker) == 0
+    n = len(broker.calls)
+    assert ex(db, broker) == 0 and len(broker.calls) == n
+
+
+def test_skip_entry_if_open_buy(setup):
+    db, broker = setup
+    broker.open_buys.add("SPY")
+    assert ex(db, broker) == 0
+    assert not any(c[0] == "buy_limit" for c in broker.calls)
+
+
+def test_whole_share_entry(setup, monkeypatch):
+    db, broker = setup
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: DayPlan(DATES[-1], "aggressive", entries=[
+        Entry("SPY", 10.7, 99.0, 95.0, 110.0), Entry("XLF", 0.4, 99.0, 95.0, 110.0)]))
+    assert ex(db, broker) == 0
+    assert [c for c in broker.calls if c[0] == "buy_limit"] == [("buy_limit", "SPY", 10, 99.0)]
+
+
+def test_tp1_skipped_when_exiting(setup, monkeypatch):
+    db, broker = setup
+    monkeypatch.setattr(runner.data, "load_prices", lambda tickers, start, *a, **k:
+                        {t: frame(high=250.0) for t in tickers})
+    assert ex(db, broker) == 0
+    assert [c for c in broker.calls if c[:2] == ("sell_market", "GLD")] == [("sell_market", "GLD", 5)]
+
+
+def test_stop_fill_logged_not_mismatch(setup):
+    db, broker = setup
+    broker.pos["XLK"], broker.fills = 0, {"XLK": 3}
+    assert ex(db, broker) == 0
+    con = sqlite3.connect(db)
+    assert "XLK" not in dict(con.execute("SELECT ticker, qty FROM positions"))
+    assert ("XLK", "exit") in set(con.execute("SELECT ticker, action FROM decisions"))
+
+
+def test_kill_checked_before_reconcile_and_sticky(setup, tmp_path):
+    db, broker = setup
+    broker.pos["XLK"] = 4                          # mismatch would return 3
+    State(db).log_equity(DATES[0], 100_000, 0)     # huge drop -> kill
+    assert ex(db, broker) == 2
+    assert (tmp_path / "KILL").exists() and broker.positions() == {}
+
+
+def test_refuse_non_du_account(setup):
+    db, broker = setup
+    broker.accts = ["U1234567"]
+    assert ex(db, broker) == 4 and broker.calls == []
+
+
+def test_pending_open_order_cancelled_then_dropped(setup, monkeypatch):
+    db, broker = setup
+    st = State(db)
+    st.save_positions(st.load_positions() + [Position("SPY", 10, 99, DATES[-1], 95, 110)])
+    broker.open_buys.add("SPY")
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: DayPlan(DATES[-1], "aggressive"))
+    assert ex(db, broker) == 0
+    assert ("cancel_all", "SPY") in broker.calls
+    assert ("SPY", "unfilled") in set(sqlite3.connect(db).execute("SELECT ticker, action FROM decisions"))
+
+
+def test_partial_fill_adopted(setup, monkeypatch):
+    db, broker = setup
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: DayPlan(DATES[-1], "aggressive"))
+    st = State(db)
+    st.save_positions(st.load_positions() + [Position("SPY", 10, 99, DATES[-1], 95, 110)])
+    broker.pos["SPY"], broker.costs["SPY"] = 4, 98.5
+    assert ex(db, broker) == 0
+    assert ("set_stop", "SPY", 4, 95) in broker.calls
+    row = sqlite3.connect(db).execute("SELECT qty, entry_price FROM positions WHERE ticker='SPY'").fetchone()
+    assert row == (4, 98.5)
+
+
+def test_disconnect_in_finally(setup, monkeypatch):
+    db, broker = setup
+    hits = []
+    broker.disconnect = lambda: hits.append(1)
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        ex(db, broker)
+    assert hits == [1]
+
+
+class FakeIB:
+    def __init__(self, trades=(), summary=()):
+        self.trades, self.summary, self.placed, self.cancelled = list(trades), list(summary), [], []
+
+    def reqAllOpenOrders(self):
+        return self.trades
+
+    def placeOrder(self, c, o):
+        self.placed.append((c, o))
+        return SimpleNamespace(order=o)
+
+    def cancelOrder(self, o):
+        self.cancelled.append(o)
+
+    def accountSummary(self):
+        return self.summary
+
+    def qualifyContracts(self, *c):
+        return []
+
+
+def ibb(ib):
+    b = object.__new__(IBBroker)
+    b.ib, b._contracts = ib, {}
+    return b
+
+
+def test_ib_set_stop_modifies_in_place():
+    from ib_async import Stock, StopOrder
+    c = Stock("XLK", "SMART", "USD", conId=1)
+    o = StopOrder("SELL", 3, 90.0, tif="GTC")
+    ib = FakeIB([SimpleNamespace(contract=c, order=o)])
+    b = ibb(ib)
+    b._contracts["XLK"] = c
+    b.set_stop("XLK", 2, 95.0)
+    assert ib.cancelled == [] and ib.placed[0][1] is o and o.auxPrice == 95.0 and o.totalQuantity == 2
+
+
+def test_ib_unqualified_contract_skipped():
+    b = ibb(FakeIB())
+    assert b._contract("NOPE") is None and "NOPE" not in b._contracts
+
+
+def test_ib_base_currency_netliq():
+    def v(cur, val):
+        return SimpleNamespace(tag="NetLiquidation", currency=cur, value=val)
+    assert ibb(FakeIB(summary=[v("EUR", "9000"), v("BASE", "9100")])).equity() == 9100
+    assert ibb(FakeIB(summary=[v("EUR", "9000")])).equity() == 9000
