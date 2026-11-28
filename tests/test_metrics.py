@@ -10,9 +10,9 @@ def _idx(n):
 
 
 def test_doubling_cagr():
-    eq = pd.Series(np.geomspace(100, 200, 253), index=_idx(253))
+    eq = pd.Series(np.geomspace(100, 200, 366), index=pd.date_range("2021-01-01", periods=366))
     s = compute_stats(eq, pd.DataFrame(columns=TRADE_COLS))
-    assert abs(s["cagr"] - 1) < 1e-9
+    assert abs(s["cagr"] - 1) < 0.01        # calendar years, ~1y span
     assert s["max_dd"] == 0 and s["n_trades"] == 0 and s["exposure"] == 0
 
 
@@ -32,3 +32,12 @@ def test_flat_and_empty():
     s = compute_stats(pd.Series([100.0] * 10, index=_idx(10)), pd.DataFrame(columns=TRADE_COLS))
     assert s["sharpe"] == 0 and s["vol"] == 0 and s["cagr"] == 0
     assert compute_stats(pd.Series(dtype=float), None)["n_trades"] == 0
+
+
+def test_calendar_annualisation_with_weekends():
+    idx = pd.date_range("2020-01-01", periods=731)              # 7-day calendar, 2 years
+    eq = pd.Series(np.geomspace(100, 400, 731), index=idx)
+    eq.attrs["gross_exposure"] = pd.Series(0.5, index=idx)
+    s = compute_stats(eq, None)
+    assert abs(s["cagr"] - 1) < 0.01                            # not ~ (1+x)^(252/730)
+    assert s["gross_exposure"] == 0.5

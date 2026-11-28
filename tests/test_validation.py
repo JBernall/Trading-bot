@@ -27,7 +27,7 @@ def test_monte_carlo_deterministic():
     tr = pd.DataFrame({"pnl": [10, -20, 5, 30, -15, 8.0]})
     a = validation.monte_carlo(tr, 100, n=200, seed=1)
     assert a == validation.monte_carlo(tr, 100, n=200, seed=1)
-    assert abs(a["final"][50] - 118) < 1e-9          # final equity independent of order
+    assert a["final"][5] < a["final"][50] < a["final"][95]   # bootstrap + compounding spreads finals
     assert a["max_dd"][5] <= a["max_dd"][95] <= 0
 
 
@@ -57,3 +57,13 @@ def test_stress_costs_restores(monkeypatch):
     validation.stress_costs({}, Params(), mult=2)
     assert seen["default"] == before["default"] * 2
     assert config.COST_PER_SIDE == before
+
+
+def test_benchmarks_ffill_union_calendar():
+    idx = pd.bdate_range("2019-12-23", periods=20)
+    c = pd.Series(100.0, index=idx)
+    c.loc["2020-01-13":] = 110.0                                # +10% on a Monday
+    cal = pd.date_range(idx[0], idx[-1])                        # crypto adds weekends
+    fr = {"ETF": pd.DataFrame({"close": c}), "BTC": pd.DataFrame({"close": pd.Series(100.0, index=cal)})}
+    bh = validation.benchmarks(fr, capital=1000)["buy_hold"]
+    assert abs(bh.iloc[-1] - 1050) < 1e-6                       # Monday return kept, 50/50 weights

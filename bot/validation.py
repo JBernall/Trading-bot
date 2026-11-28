@@ -12,7 +12,7 @@ from bot.config import Params
 from bot.contracts import TRADE_COLS
 from bot.metrics import compute_stats, max_drawdown
 
-DEFAULT_GRID = {"cmf_min": [0.05, 0.10, 0.15], "adx_min": [14.0, 20.0], "stop_k": [1.5, 2.0]}  # 12 combos
+DEFAULT_GRID = {"stop_k": [1.5, 3.0], "tp1_k": [2.0, 100.0], "max_per_asset": [0.10, 0.25]}  # 8 combos
 
 
 def _closes(frames):
@@ -21,7 +21,7 @@ def _closes(frames):
 
 def benchmarks(frames, start=None, end=None, capital=config.INITIAL_CAPITAL) -> dict:
     """Equal-weight buy&hold and 12m time-series momentum, monthly rebalance, close prices only."""
-    full = _closes(frames)
+    full = _closes(frames).ffill()   # union calendar: ETFs carry Friday close over weekends
     rets = full.pct_change(fill_method=None).loc[start:end]
     sigs = {"buy_hold": full.shift(1).notna(), "tsmom": full.pct_change(252, fill_method=None).shift(1) > 0}
     first = ~pd.Series(rets.index.to_period("M"), index=rets.index).duplicated().to_numpy()
@@ -92,12 +92,18 @@ def sensitivity(frames, p: Params, fields, pct=0.2, start=None, end=None) -> pd.
 
 
 def monte_carlo(trades, capital, n=1000, seed=0) -> dict:
-    """Percentiles (5/50/95) of max_dd and final equity over shuffled trade-pnl order."""
+    """Percentiles (5/50/95) of max_dd and final equity, bootstrapping trade returns WITH replacement
+    and compounding. Trade return = pnl / equity just before it, replaying trades in exit order."""
     pnl = trades["pnl"].astype(float).to_numpy() if len(trades) else np.zeros(1)
+    if len(trades) and "exit_date" in trades:
+        pnl = pnl[np.argsort(pd.to_datetime(trades["exit_date"]).to_numpy(), kind="stable")]
+    before = capital + np.concatenate([[0.0], np.cumsum(pnl)[:-1]])
+    r = pnl / np.where(before > 0, before, np.nan)
+    r = np.nan_to_num(r, nan=-1.0)
     rng = np.random.default_rng(seed)
     dds, finals = np.empty(n), np.empty(n)
     for i in range(n):
-        eq = np.concatenate([[capital], capital + np.cumsum(rng.permutation(pnl))])
+        eq = capital * np.concatenate([[1.0], np.cumprod(1 + rng.choice(r, len(r)))])
         dds[i] = max_drawdown(pd.Series(eq))
         finals[i] = eq[-1]
     q = [5, 50, 95]
@@ -122,11 +128,13 @@ def _table(stats: dict) -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="skip walk-forward and sensitivity")
+    ap.add_argument("--cache-dir", default="data/cache")
     a = ap.parse_args(argv)
     from bot.data import load_prices
     from bot.indicators import add_indicators
     p = Params()
-    frames = {t: add_indicators(df, p) for t, df in load_prices(config.TICKERS, config.START_DATE).items()}
+    frames = {t: add_indicators(df, p) for t, df in load_prices(config.TICKERS, config.START_DATE,
+                                                                    cache_dir=a.cache_dir).items()}
     os.makedirs("results", exist_ok=True)
     full = backtest.run_backtest(frames, p)
     eq = pd.DataFrame({"strategy": full.equity})
@@ -137,9 +145,21 @@ def main(argv=None):
     stress = stress_costs(frames, p)
     stats["costs_x2"] = compute_stats(stress.equity, stress.trades)
     mc = monte_carlo(full.trades, config.INITIAL_CAPITAL)
+    rp = dataclasses.replace
+    noTP = rp(p, tp1_k=1e6, stop_k=3.0)
+    variants = {"a_defaults": full,
+                "b_no_overnight": backtest.run_backtest(frames, rp(p, overnight_rule=False)),
+                "c_noTP_stop3": backtest.run_backtest(frames, noTP),
+                "d_c+wider_caps": backtest.run_backtest(frames, rp(noTP, max_per_asset=0.25, max_per_sector=0.4,
+                                                                   max_per_region=0.6)),
+                "e_market_entry": backtest.run_backtest(frames, rp(p, k_strong=0.0, k_mid=0.0, k_weak=0.0))}
+    vstats = {k: compute_stats(r.equity, r.trades) for k, r in variants.items()}
+    vstats.update({k: stats[k] for k in ("buy_hold", "tsmom")})
     lines = ["# Validation report", "", "## Full sample", "", _table(stats), "",
-             "## Monte Carlo (trade order shuffled, n=1000, percentiles 5/50/95)", "",
-             f"- max_dd: {mc['max_dd']}", f"- final equity: {mc['final']}", ""]
+             "## Monte Carlo (trade returns bootstrapped w/ replacement, compounded, n=1000, percentiles 5/50/95)", "",
+             f"- max_dd: {mc['max_dd']}", f"- final equity: {mc['final']}", "",
+             "## Variants (full sample)", "", _table(vstats), "",
+             "Note: variants chosen in-sample are NOT validated; only walk-forward OOS results count.", ""]
     checks = {}
     if not a.quick:
         oos_eq, oos_tr, chosen = walk_forward(frames, p)
