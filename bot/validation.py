@@ -65,7 +65,9 @@ def walk_forward(frames, p: Params, grid=None, train_years=4, test_years=1, obje
             if best is None or score > best_score:
                 best, best_score = combo, score
         res = backtest.run_backtest(frames, dataclasses.replace(p, **best), _day(tr_end), _day(te_end - pd.Timedelta(days=1)))
-        rets.append(res.equity.pct_change().fillna(0.0))
+        ret = res.equity.pct_change().fillna(0.0)
+        ret.attrs = {}   # pd.concat compares attrs; Series-valued attrs raise
+        rets.append(ret)
         trades.append(res.trades)
         chosen.append((_day(tr_end), best))
         t0 = t0 + pd.DateOffset(years=test_years)

@@ -39,6 +39,7 @@ def test_walk_forward_windows(monkeypatch):
         idx = pd.bdate_range(start, end)
         eq = pd.Series(100 * (1 + 0.001 * p.cmf_min) ** np.arange(len(idx)), index=idx)
         tr = pd.DataFrame([["UP", idx[0], 1, idx[-1], 2, 1, 1.0, "x"]], columns=TRADE_COLS)
+        eq.attrs["gross_exposure"] = pd.Series([0.1] * len(eq))   # real engine attaches this; concat must cope
         return Result(eq, tr)
 
     monkeypatch.setattr(backtest, "run_backtest", fake)
