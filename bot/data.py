@@ -14,7 +14,8 @@ def _clean(df: pd.DataFrame) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")].sort_index().dropna(subset=["close"])
 
 
-def load_prices(tickers: list[str], start: str, end: str | None = None, cache_dir: str = "data/cache") -> dict[str, pd.DataFrame]:
+def load_prices(tickers: list[str], start: str, end: str | None = None, cache_dir: str = "data/cache",
+                force_refresh: bool = False) -> dict[str, pd.DataFrame]:
     """Daily adjusted OHLCV per ticker (contracts.PRICE_COLS), cached on disk."""
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
     start_ts, end_ts = pd.Timestamp(start), (pd.Timestamp(end) if end else None)
@@ -24,7 +25,7 @@ def load_prices(tickers: list[str], start: str, end: str | None = None, cache_di
     for t in tickers:
         path = Path(cache_dir) / f"{t}.csv"
         df = None
-        if path.exists():
+        if path.exists() and not force_refresh:
             df = pd.read_csv(path, index_col=0, parse_dates=True)
             if df.empty or df.index[0] > start_ts + pd.offsets.BDay(5) or df.index[-1] < need_last:
                 df = None
