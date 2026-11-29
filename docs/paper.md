@@ -468,9 +468,9 @@ Solo pasa la **zona de ruido en QQQ a 1× y 2×**, y por poco (0,76 y 0,74 con c
 
 **Revisión independiente (sus conclusiones; condiciones operativas en `docs/intraday.md` §7):**
 - El walk-forward está limpio (sin fuga del periodo de prueba). Aun así, los parámetros base los publicaron los autores sobre SPY 2007–2024, que solapa el OOS: **no es un OOS totalmente limpio**.
-- Resultados con barras de 1 min ≈ resultados con 5 min: no depende de la resolución.
+- Resultados con barras de 1 min ≈ resultados con 5 min: con la configuración fija (lookback 14, revisiones cada 30 min) el Sharpe OOS 2019–2026 es 1,43 en ambas resoluciones, con correlación diaria 0,999. No depende de la resolución.
 - Coste realista de MNQ (abajo) y latencia de 5 min (decisión al cierre de barra, orden a la apertura de la siguiente) ya incluidos.
-- Corregido por el número de configuraciones y estrategias probadas (Sharpe deflactado), la significación del 1,28 se debilita: con SE ≈ 0,48 no se puede descartar que sea en buena parte selección.
+- Corregido por el número de configuraciones y estrategias probadas (Sharpe deflactado, suponiendo 12–24 pruebas efectivas), la probabilidad de que el Sharpe verdadero sea positivo es 0,81–0,98 con costes "papel", pero solo 0,25–0,69 con costes conservadores: con SE ≈ 0,48 no se puede descartar que sea en buena parte selección. Estas cifras son la estimación del revisor; no hay script reproducible en el repositorio.
 - **Concentración:** los 10 mejores días aportan ~40 % de la suma de rentabilidades diarias de la zona de ruido 1× OOS con costes papel (el revisor da 41 %; con costes conservadores, 68 %; cálculo en `scripts/make_figures.py`).
 - **Sharpe realista esperado ≈ 0,6 (rango 0,4–0,8)**, muy por debajo de lo publicado y del 1,28 del backtest.
 
