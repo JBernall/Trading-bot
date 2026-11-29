@@ -206,7 +206,7 @@ def live():
         else:
             st.write(ai_last.get("market_view", ""))
             if ai_last.get("decisions"):
-                st.dataframe(pd.DataFrame(ai_last["decisions"]), hide_index=True, use_container_width=True)
+                st.dataframe(pd.DataFrame(ai_last["decisions"]), hide_index=True, width="stretch")
 
     st.subheader("Posiciones")
     if len(pos):

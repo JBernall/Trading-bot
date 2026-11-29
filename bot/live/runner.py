@@ -233,7 +233,9 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     if live:
         st.log_equity(last_date, equity, cash)
     if args.strategy == "ai":   # model proposes; bot.ai.to_plan + guard below enforce size/leverage/stops
-        plan, audit = ai.plan_day(frames, last_date, positions, equity, cash)
+        # only instruments the broker can trade (UCITS mode drops crypto/UNG/DBA): no wasted position slots
+        tradable = {t: df for t, df in frames.items() if contract_params(t) is not None}
+        plan, audit = ai.plan_day(tradable, last_date, positions, equity, cash)
         st.set_meta("ai_last", json.dumps({"date": str(last_date.date()), **audit}))
         st.log_event("ERROR" if "error" in audit else "INFO", "AI: " + json.dumps(audit)[:4000])
         if "error" in audit:

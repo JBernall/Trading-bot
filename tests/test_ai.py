@@ -100,3 +100,46 @@ def test_runner_ai_end_to_end(setup, monkeypatch):
     buys = [c for c in broker.calls if c[0] == "buy_limit"]
     assert len(buys) == 1 and buys[0][1] == "SPY" and buys[0][2] * buys[0][3] <= 2 * 9_800
     assert json.loads(sqlite3.connect(db).execute("SELECT value FROM meta WHERE key='ai_last'").fetchone()[0])["model"] == "fake"
+
+
+def test_runner_ai_multi_day_lifecycle(setup, monkeypatch):
+    """Day 1 buy -> day 2 fill adopted + stop ratcheted -> day 3 AI closes. Same DB and broker throughout."""
+    import sqlite3
+    from bot.live import runner
+    db, broker = setup
+    broker.prices["SPY"] = 100.0   # fake broker marks SPY at the frame close
+    monkeypatch.setattr(ai, "fetch_news", lambda frames: {})
+    script = {"2026-01-05": [("SPY", "buy", 0.8, 0.03)], "2026-01-06": [("SPY", "hold", 0.6, 0.01)],
+              "2026-01-07": [("SPY", "close", 0.9, 0)]}
+    seen = []
+
+    def fake_ask(snap, client=None):
+        day = sorted(script)[len(seen)]
+        seen.append(set(snap["assets"]))
+        return _out(*script[day]), {"model": "fake"}
+
+    monkeypatch.setattr(ai, "ask", fake_ask)
+    for day in script:
+        monkeypatch.setattr(runner, "_now", lambda d=day: pd.Timestamp(d + " 17:00", tz="America/New_York"))
+        assert runner.main(["--execute", "--db", db, "--strategy", "ai"], broker=broker) == 0, day
+        if day == "2026-01-05":
+            qty, stop0 = broker.pos["SPY"], broker.stops["SPY"][1]
+            assert qty > 0 and stop0 < 100
+        if day == "2026-01-06":
+            assert broker.stops["SPY"][1] > stop0                 # trailing stop moved up
+    assert not broker.positions().get("SPY") and "SPY" not in broker.stops
+    con = sqlite3.connect(db)
+    assert "SPY" not in dict(con.execute("SELECT ticker, qty FROM positions"))
+    assert {"entry", "update", "exit"} <= {a for (a,) in con.execute("SELECT action FROM decisions WHERE ticker='SPY'")}
+
+
+def test_runner_ai_only_sees_tradable_ucits(setup, monkeypatch):
+    from bot.live import runner
+    db, broker = setup
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    monkeypatch.setattr(runner.config, "TICKERS", ["SPY", "GLD", "XLK", "BTC-USD", "UNG"])
+    monkeypatch.setattr(ai, "fetch_news", lambda frames: {})
+    seen = {}
+    monkeypatch.setattr(ai, "ask", lambda snap, client=None: (seen.update(snap["assets"]) or _out(), {"model": "fake"}))
+    assert runner.main(["--dry-run", "--db", db, "--strategy", "ai"], broker=broker) == 0
+    assert set(seen) == {"SPY", "GLD", "XLK"}
