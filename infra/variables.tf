@@ -70,8 +70,13 @@ variable "bot_mode" {
 }
 
 variable "bot_strategy" {
-  type    = string
-  default = "lite"
+  description = "passive (default, recommended for small accounts) | lite | mark3."
+  type        = string
+  default     = "passive"
+  validation {
+    condition     = contains(["passive", "lite", "mark3"], var.bot_strategy)
+    error_message = "bot_strategy must be passive, lite or mark3."
+  }
 }
 
 variable "trading_mode" {

@@ -6,7 +6,7 @@ Modes:
   --execute             : IBBroker. Refused on a non-paper port (paper: 4002/4004/7497) or non-DU account
                           unless --i-understand-live / BOT_ALLOW_LIVE=yes.
 
-Env (CLI flags win): BOT_STRATEGY (mark3|lite), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
+Env (CLI flags win): BOT_STRATEGY (passive|mark3|lite; default passive), PASSIVE_WEIGHTS (default SPY:0.6,IEF:0.4), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
 BOT_PAUSE_FILE, BOT_CACHE_DIR, IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart),
 TRADING_MODE (paper|live; live + a paper IB_PORT is refused), BOT_ALLOW_LIVE=yes (same as --i-understand-live),
 HEALTHCHECK_URL (GET after a healthy run; failures ignored).
@@ -20,6 +20,9 @@ Exit codes: 0 ok / nothing to do (non-session day, already processed), 1 error (
 in execute mode; heartbeat status=error), 2 kill, 3 reconcile mismatch,
 4 live refused, 5 stale data.
 Pause: the file $BOT_PAUSE_FILE (default ./PAUSE) -> no new entries; exits, stops and TP still managed.
+Passive (BOT_STRATEGY=passive): no indicators/stops/TP; bot.passive.plan_passive rebalances to PASSIVE_WEIGHTS
+(initial buy, then drift > band or first January session); sells at market, buys as marketable limits (close x 1.005),
+no stops; meta.last_rebalance. No automatic daily-loss/drawdown kill (manual KILL file still flattens); PAUSE = no buys.
 Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
 A breach writes the KILL file, so the bot stays stopped until a human deletes it.
 """
@@ -31,6 +34,7 @@ import os
 import sys
 import urllib.request
 from dataclasses import replace
+from datetime import date
 from functools import lru_cache
 import exchange_calendars as xcals
 import pandas as pd
@@ -41,7 +45,7 @@ from bot.live import guard
 from bot.live.alerts import notify
 from bot.live.broker import PAPER_PORTS, IBBroker, PaperBroker, contract_params, ib_port
 from bot.live.state import State
-from bot import data, indicators, signals
+from bot import data, indicators, passive, signals
 
 log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
@@ -111,10 +115,12 @@ def run(args, broker=None) -> int:
     st = State(args.db)
     st.hb = args.hb
     positions = st.load_positions()
+    is_passive = getattr(args, "strategy", "") == "passive"
+    tickers = list(args.weights) if is_passive else config.TICKERS
 
     start = (pd.Timestamp.today() - pd.Timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    frames = {t: indicators.add_indicators(df, p)
-              for t, df in data.load_prices(config.TICKERS, start, force_refresh=True,
+    frames = {t: df if is_passive else indicators.add_indicators(df, p)
+              for t, df in data.load_prices(tickers, start, force_refresh=True,
                                                    cache_dir=os.environ.get("BOT_CACHE_DIR", "data/cache")).items() if len(df)}
     # Never trade on an unfinished bar: drop anything dated after the last completed session (live path only).
     done = last_completed_session(_now())
@@ -165,7 +171,9 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     usd = broker.usd_rate()   # base ccy -> USD; strategy, guards and DB equity are USD
     equity, cash = broker.equity() * usd, broker.cash() * usd
     args.hb["equity"] = equity
-    reason = guard.check_kill(st.equity_history(), equity)
+    passive_mode = args.strategy == "passive"
+    # Passive: no automatic daily-loss/drawdown kill (selling in a drawdown is what passive avoids).
+    reason = None if passive_mode else guard.check_kill(st.equity_history(), equity)
     if reason:
         return kill(broker, st, reason, live)
 
@@ -182,8 +190,9 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
                 st.log_decision(last_date, x.ticker, "unfilled", f"limit {x.entry_price}")
                 continue
             x = replace(x, qty=bpos[x.ticker], entry_price=costs.get(x.ticker) or x.entry_price)
-            broker.set_stop(x.ticker, _whole(x.qty), x.stop)
-            st.log_order(x.ticker, "SELL", _whole(x.qty), "STP", x.stop, tag)
+            if x.stop:   # passive positions have no stop
+                broker.set_stop(x.ticker, _whole(x.qty), x.stop)
+                st.log_order(x.ticker, "SELL", _whole(x.qty), "STP", x.stop, tag)
         kept.append(x)
 
     # Stops filled at the broker: record as exits, drop (or resize) in DB.
@@ -213,6 +222,8 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     save()
     if live:
         st.log_equity(last_date, equity, cash)
+    if passive_mode:
+        return _passive(args, broker, st, frames, by_t, last_date, equity, cash, save)
 
     plan = signals.plan_day(frames, last_date, positions, equity, cash, p)
     plan, violations = guard.check_orders(plan, equity)
@@ -301,6 +312,60 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     return 0
 
 
+def _passive(args, broker, st, frames, by_t, last_date, equity, cash, save) -> int:
+    live, tag, w = args.execute, "sent" if args.execute else "dry-run", args.weights
+    closes = {t: float(df["close"].iloc[-1]) for t, df in frames.items()}
+    lr = st.get_meta("last_rebalance")
+    lr = date.fromisoformat(lr) if lr else None
+    held, today = broker.positions(), last_date.date()
+    why = passive.needs_rebalance(closes, held, equity, w, lr, today)
+    orders = passive.plan_passive(closes, held, cash, equity, w, lr, today)
+    paused = guard.pause_file_present()
+    if paused and any(o.side == "BUY" for o in orders):
+        st.log_event("INFO", "PAUSE: passive buys skipped")
+        orders = [o for o in orders if o.side == "SELL"]
+    prices = {o.ticker: round(closes[o.ticker] * 1.005, 2) if o.side == "BUY" else closes[o.ticker] for o in orders}
+    orders, violations = guard.check_passive_orders(orders, prices, equity, cash, w, passive.BAND)
+    for v in violations:
+        st.log_decision(last_date, v.split(":")[0], "guard_veto", v)
+    fill_day, open_buys, done = next_session(last_date), broker.open_buy_tickers(), 0
+    for o in orders:
+        x = by_t.get(o.ticker)
+        if o.side == "SELL":
+            broker.cancel_all(o.ticker)
+            oid = broker.sell_market(o.ticker, o.qty)
+            st.log_order(o.ticker, "SELL", o.qty, "MKT", None, tag, oid)
+            if x is not None:
+                by_t[o.ticker] = replace(x, qty=x.qty - o.qty)
+        else:
+            if contract_params(o.ticker) is None or o.ticker in open_buys:
+                st.log_decision(last_date, o.ticker, "skip", "unsupported at broker" if o.ticker not in open_buys
+                                else "open BUY already at broker")
+                continue
+            oid = broker.buy_limit(o.ticker, o.qty, prices[o.ticker])   # no stop in passive
+            if oid is None:
+                st.log_decision(last_date, o.ticker, "skip", "contract unavailable")
+                continue
+            st.log_order(o.ticker, "BUY", o.qty, "LMT", prices[o.ticker], tag, oid)
+            # Pending: next run adopts the broker's fill qty/avg cost (same path as active entries).
+            by_t[o.ticker] = Position(o.ticker, (x.qty if x else 0) + o.qty, prices[o.ticker], fill_day, 0.0, 0.0)
+        st.log_decision(last_date, o.ticker, "rebalance", f"{o.side} {o.qty} ({why})")
+        done += 1
+        save()
+    if live:
+        if done:
+            st.set_meta("last_rebalance", today)
+        st.set_meta("last_processed", today)
+    cur = passive.current_weights(closes, held, equity)
+    summary = (f"{today} [passive]{' PAUSED' if paused else ''} eq={equity:,.0f} cash={cash:,.0f} | "
+               + " ".join(f"{t} {cur.get(t, 0):.0%}/{x:.0%}" for t, x in w.items())
+               + f" | orders {done} vetoed {len(violations)}" + (f" ({why})" if why else ""))
+    st.log_event("INFO", summary)
+    notify(summary + ("" if live else " (dry-run)"))
+    args.hb.update(status="ok", message=summary)
+    return 0
+
+
 def _healthcheck() -> None:
     url = os.environ.get("HEALTHCHECK_URL", "").strip()
     if not url:
@@ -320,6 +385,14 @@ class _Parser(argparse.ArgumentParser):
         raise _ArgError(message)
 
 
+def _weights_ok(args) -> bool:
+    try:
+        args.weights = passive.parse_weights()
+        return True
+    except ValueError:
+        return False
+
+
 def _refuse(args, msg) -> int:
     log.error(msg)
     notify(f"STOP: {msg}")
@@ -335,7 +408,7 @@ def main(argv=None, broker=None) -> int:
     g.add_argument("--execute", action="store_true")
     ap.add_argument("--i-understand-live", action="store_true")
     ap.add_argument("--db", default=os.environ.get("BOT_DB", "bot.db"))
-    ap.add_argument("--strategy", default=os.environ.get("BOT_STRATEGY", "mark3"))
+    ap.add_argument("--strategy", default=os.environ.get("BOT_STRATEGY", "passive"))
     hb = {"status": "error", "orders": 0, "equity": None, "message": ""}
     try:
         args, err = ap.parse_args(argv), None
@@ -352,8 +425,10 @@ def main(argv=None, broker=None) -> int:
     try:
         if err:
             rc = _refuse(args, f"bad arguments: {err}")
-        elif args.strategy not in ("mark3", "lite"):
-            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be mark3|lite, got {args.strategy!r}")
+        elif args.strategy not in ("passive", "mark3", "lite"):
+            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be passive|mark3|lite, got {args.strategy!r}")
+        elif args.strategy == "passive" and not _weights_ok(args):
+            rc = _refuse(args, f"bad PASSIVE_WEIGHTS {os.environ.get('PASSIVE_WEIGHTS')!r}")
         elif not (args.dry_run or args.execute) and mode != "dry-run":
             rc = _refuse(args, f"BOT_MODE must be dry-run|execute, got {mode!r} "
                                "(live = BOT_MODE=execute + TRADING_MODE=live + IB_PORT=4003 + BOT_ALLOW_LIVE=yes)")
