@@ -11,7 +11,7 @@ import streamlit as st
 try:
     from bot.config import INITIAL_CAPITAL, MAX_DRAWDOWN_KILL
 except Exception:  # dashboard must run even if bot package can't import
-    INITIAL_CAPITAL, MAX_DRAWDOWN_KILL = 10_000.0, 0.25
+    INITIAL_CAPITAL, MAX_DRAWDOWN_KILL = 5_000.0, 0.25
 
 DB = os.environ.get("BOT_DB", "bot.db")
 KILL = os.environ.get("BOT_KILL_FILE", "KILL")

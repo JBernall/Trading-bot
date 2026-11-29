@@ -6,7 +6,7 @@ default in your own module and report it.
 from dataclasses import dataclass, field
 
 # ---- Phase 0 defaults (placeholders until the user decides) -----------------
-INITIAL_CAPITAL = 10_000.0          # account currency; ponytail: no FX conversion, backtest in USD
+INITIAL_CAPITAL = 5_000.0           # owners start with ~5k; ponytail: no FX conversion, backtest in USD
 MAX_DRAWDOWN_KILL = 0.25            # kill switch: stop bot at -25% from equity peak
 MAX_DAILY_LOSS_KILL = 0.05          # kill switch: stop bot at -5% in one day
 BENCHMARK = "SPY"                   # Mark 3 exit rule 9 (emergency market switch)
