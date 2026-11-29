@@ -121,6 +121,8 @@ def main():
     fig.tight_layout(); fig.savefig(os.path.join(a.out, "e_trade_returns.png")); plt.close(fig)
 
     fig_blend(a.results, a.out)
+    fig_multimarket(a.results, a.out)
+    blend_leverage(a.results)
 
 
 def fig_blend(results, out):
@@ -150,6 +152,59 @@ def fig_blend(results, out):
     ax1.legend(frameon=False, fontsize=8)
     ax2.set_ylabel("Caída desde máx. (%)")
     fig.tight_layout(); fig.savefig(os.path.join(out, "f_blend.png")); plt.close(fig)
+
+
+def fig_multimarket(results, out):
+    """(g) Per-market noise-area Sharpe (x1 costs, 2016-2026) from report_portfolio_mm.md (preregistered test)."""
+    import re
+    f = os.path.join(results, "report_portfolio_mm.md")
+    if not os.path.exists(f):
+        print("skip g_multimarket: no report_portfolio_mm.md"); return
+    txt = open(f).read().split("## Per market, 2021-2026")[0]
+    rows = re.findall(r"^\| (\w+) \| x1 \| [^|]+\| [^|]+\| ([-\d.]+) ± ([\d.]+) \|", txt, re.M)
+    d = pd.DataFrame(rows, columns=["m", "sr", "se"]).astype({"sr": float, "se": float}).sort_values("sr")
+    hi = {"QQQ", "XLK"}
+    cols = ["#1f6f8b" if m in hi else ("#b0b0b0" if m != "SPY" else "#7a7a7a") for m in d.m]
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    ax.bar(d.m, d.sr, yerr=d.se, color=cols, capsize=3, error_kw={"lw": 0.8, "alpha": 0.6})
+    ax.axhline(0, color="black", lw=0.8)
+    ax.axhline(1.0, color="crimson", ls="--", lw=1)
+    ax.text(-0.4, 1.05, "criterio Sharpe 1,0", color="crimson", fontsize=8)
+    ax.set_ylabel("Sharpe (± 1 SE)")
+    ax.set_title("Zona de ruido 1×, costes realistas (×1), 2016–2026, test preregistrado\n"
+                 "azul: Nasdaq/tecnología (QQQ, XLK); QQQ y SPY ya se habían examinado")
+    plt.setp(ax.get_xticklabels(), rotation=45)
+    fig.tight_layout(); fig.savefig(os.path.join(out, "g_multimarket.png")); plt.close(fig)
+    print("multimarket Sharpe x1:", dict(zip(d.m, d.sr)), "positive:", int((d.sr > 0).sum()))
+
+
+def blend_leverage(results):
+    """80 % noise-area 1x + 20 % QQQ buy&hold (OOS 2019-2026, daily rebalanced), levered L x, no financing.
+    Weights were chosen after seeing the data."""
+    for cost in ("papel", "conservador"):
+        f = os.path.join(results, f"wf_intraday_QQQ_5m_{cost}_equity.csv")
+        if not os.path.exists(f):
+            print(f"skip blend leverage: no {f}"); continue
+        e = pd.read_csv(f, index_col=0, parse_dates=True)
+        r = e.pct_change()
+        r.iloc[0] = e.iloc[0] - 1
+        na = r["Noise-area 1x"]
+        top = na.sort_values(ascending=False).head(10).sum() / na.sum()
+        print(f"[{cost}] noise-area 1x: top-10 days / sum of daily returns = {top:.2f}")
+        base = 0.8 * na + 0.2 * r["Buy & hold (close-close)"]
+        print(f"[{cost}] 80/20 blend, levered (no financing), OOS {e.index[0].date()} -> {e.index[-1].date()}")
+        print("| L | CAGR | Vol | Sharpe | MaxDD | Worst year | Years >= 50 % | Kill -25 % |")
+        for L in range(1, 6):
+            x = (L * base).clip(lower=-1)
+            eq = (1 + x).cumprod()
+            yrs = len(x) / 252
+            dd = eq / eq.cummax() - 1
+            yr = eq.resample("YE").last().pct_change()
+            yr.iloc[0] = eq.resample("YE").last().iloc[0] - 1
+            kill = dd[dd <= -0.25]
+            print(f"| {L} | {eq.iloc[-1] ** (1 / yrs) - 1:+.1%} | {x.std() * 252 ** .5:.1%} | "
+                  f"{x.mean() / x.std() * 252 ** .5:.2f} | {dd.min():.1%} | {yr.min():+.1%} ({yr.idxmin().year}) | "
+                  f"{int((yr >= 0.5).sum())}/{len(yr)} | {kill.index[0].date() if len(kill) else 'no'} |")
 
 
 if __name__ == "__main__":
