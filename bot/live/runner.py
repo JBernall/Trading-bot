@@ -1,11 +1,10 @@
-"""Daily paper-trading run (Phase 3). Run ONCE per day after the US close, e.g. via cron:
-
-    # 22:30 Europe/Madrid, Mon-Fri (US close 22:00 CET); IB Gateway (paper, port 4002) must be running
-    30 22 * * 1-5  cd /path/to/Trading-bot && .venv/bin/python -m bot.live.runner --execute --db bot.db >> logs/live.log 2>&1
+"""Daily run. ONCE per weekday after the US close. In production it is scheduled by supercronic inside the
+`bot` container (deploy/crontab: 22:30 Europe/London) against the IB Gateway container (paper port 4004).
 
 Modes:
   (default) / --dry-run : PaperBroker seeded from the DB, nothing sent anywhere; DB gets decisions/events only.
-  --execute             : IBBroker. Refused on a non-paper port (4002/7497) or non-DU account unless --i-understand-live.
+  --execute             : IBBroker. Refused on a non-paper port (paper: 4002/4004/7497) or non-DU account
+                          unless --i-understand-live / BOT_ALLOW_LIVE=yes.
 
 Env (CLI flags win): BOT_STRATEGY (mark3|lite), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
 BOT_PAUSE_FILE, BOT_CACHE_DIR, IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart),
