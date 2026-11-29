@@ -178,3 +178,13 @@ Fase 2: **NO PASA** (Sharpe < 0,8; no bate referencias). Estable ±20 % y ≥200
 Escenarios de apalancamiento (`python -m bot.scenarios`, financiación 6 % solo sobre lo prestado): máximo alcanzable Lite 5,9 % anual a 1,5×; Mark 3 12,7 % a 7,5× con caída −62 %. **50 % anual no alcanzable con la evidencia actual.** Detalle en `docs/paper.md`.
 
 Decisión pendiente de los dueños: paper trading de Lite como prueba operativa (no de rentabilidad), o seguir investigando (micro-futuros, más mercados, volatility targeting).
+
+### 10.2 Nuevas líneas (2026-11-29)
+
+**Trend v2** (`python -m bot.trend_v2`): CTA en 26 futuros, largo/corto, vol targeting. Sola: CAGR 4,0 %, Sharpe 0,30, max DD −47,5 % (2000–2026). En crisis: 2008 +41 %, 2020 +51 %, 2022 +29 %. Correlación con 60/40 ≈ 0.
+
+**Cartera combinada** 70 % 60/40 + 30 % tendencia: max DD −34,7 % → −19,4 %, 2008 −20,5 % → −3,9 %, Sharpe 0,44 → 0,54 (no significativo, error ±0,20). Requiere ≥ ~$100k para replicar con micro-futuros enteros.
+
+**Intradía** (`python -m bot.intraday`): ORB, zona de ruido, Gao. Sin datos suficientes (45 días en 5 min; 2,9 años en 1 h). Única candidata: zona de ruido. Siguiente paso: descargar 1 min 2016–hoy con Alpaca (`python -m bot.intraday.download`, clave gratuita) y validar con walk-forward antes de cualquier paper trading.
+
+El objetivo de 50 % anual sigue sin apoyo en ninguna línea.
