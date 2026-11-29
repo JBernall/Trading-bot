@@ -10,20 +10,24 @@ Fecha: 2026-11-29. Fuentes de todas las cifras: `results/report.md` (Mark 3, uni
 
 **Qué es.** Un bot diario, solo largos y sin apalancamiento, que sigue tendencias en ETFs de materias primas (oro, plata, platino, cobre, petróleo), índices bursátiles, sectores de EE. UU. y bonos del Tesoro. Hay dos versiones: **Mark 3** (las reglas completas del documento original, ~30 parámetros y muchos filtros) y **Lite** (solo la entrada por tendencia y un stop dinámico ancho, sin take-profit ni filtros de correlación).
 
-**Qué se probó.** Un backtest pesimista (decisión al cierre, ejecución al día siguiente, el stop gana al take-profit, costes incluidos) sobre 2007–2026, con un walk-forward de 4 años de entrenamiento y 1 de prueba que da 16 años fuera de muestra (2011–2026). Además: sensibilidad ±20 %, Monte Carlo, costes ×2 y escenarios de apalancamiento.
+**Qué se probó.** Un backtest conservador en varios puntos (decisión al cierre, ejecución al día siguiente, el stop gana al take-profit, costes incluidos) pero optimista en otros (§4.3) sobre 2007–2026, con un walk-forward de 4 años de entrenamiento y 1 de prueba que da 16 años fuera de muestra (2011–2026). Además: sensibilidad ±20 %, Monte Carlo, costes ×2 y escenarios de apalancamiento.
 
-**Resultado (fuera de muestra, la cifra que cuenta):**
+**Resultado (fuera de muestra, la cifra que cuenta, con un matiz: el diseño de Lite se inspiró en variantes de Mark 3 vistas sobre toda la muestra 2007–2026, así que el OOS de Lite solo protege la elección dentro de su rejilla de 6 combinaciones y es optimista; §7):**
 
 | | CAGR | Volatilidad | Sharpe | Caída máx. |
 |---|---|---|---|---|
-| **Lite** (universo IB, 22 ETFs) | 4,3 % | 9,7 % | 0,485 | −14,4 % |
-| **Mark 3** (universo completo) | 2,5 % | 4,5 % | 0,557 | −10,2 % |
-| Comprar y mantener (universo IB) | 8,7 % | 14,1 % | 0,663 | −31,4 % |
-| Momentum 12 m (universo IB) | 8,4 % | 14,1 % | 0,644 | −26,8 % |
+| *Universo IB (22 ETFs)* | | | | |
+| **Lite** | 4,3 % | 9,7 % | 0,485 | −14,4 % |
+| Comprar y mantener | 8,7 % | 14,1 % | 0,663 | −31,4 % |
+| Momentum 12 m | 8,4 % | 14,1 % | 0,644 | −26,8 % |
+| *Universo completo (28 tickers, con cripto)* | | | | |
+| **Mark 3** | 2,5 % | 4,5 % | 0,557 | −10,2 % |
+| Comprar y mantener | 9,0 % | 13,4 % | 0,711 | −29,0 % |
+| Momentum 12 m | 11,7 % | 14,1 % | 0,853 | −28,2 % |
 
 Ninguna versión pasa los criterios de la Fase 2 (Sharpe OOS ≥ 0,8 y batir a las dos referencias). Ambas caen mucho menos que las referencias, pero también ganan bastante menos.
 
-**¿50 % anual?** No con esta evidencia. Con apalancamiento constante y financiación del 6 %, lo máximo que se alcanza es **5,9 % (Lite, ×1,5)** y **12,7 % (Mark 3, ×7,5)**. Con ese nivel de Mark 3, la caída máxima pasa del −60 % (−62,4 % a ×8), y en el bootstrap de años de 1 año la probabilidad de tocar el kill switch del −25 % en un año es del **55,4 %**, frente a un **17,6 %** de probabilidad de ganar ≥50 % ese año.
+**¿50 % anual?** No con esta evidencia. Con apalancamiento constante y financiación del 6 %, lo máximo que se alcanza es **5,9 % (Lite, ×1,5)** y **6,7 % (Mark 3, ×3; caída máx. −28,2 %)**. Con Mark 3 a ×3, en el bootstrap de años de 1 año la probabilidad de ganar ≥50 % en un año es del **0,8 %** (y la de tocar el kill switch del −25 %, del 1,2 %). Subir más la palanca empeora el CAGR: ×5 da 6,0 % con caída máx. −46,9 %, y ×8 da 3,2 % con −68,2 %.
 
 **Recomendación.** No poner capital real todavía. Pasar Lite a paper trading en IBKR UK ≥3 meses **como prueba operativa** (órdenes, datos, kill switch), no como prueba de que haya ventaja. En paralelo, ampliar el universo con mercados poco correlacionados (micro-futuros) y probar vol-targeting y combinación de horizontes. El objetivo realista, si alguna versión pasa la validación, es de un dígito bajo a un dígito medio anual sin apalancar.
 
@@ -68,7 +72,7 @@ Ninguna versión pasa los criterios de la Fase 2 (Sharpe OOS ≥ 0,8 y batir a l
 
 ### 4.1 Reglas Mark 3 (resumen, `bot/config.py` y `bot/signals.py`)
 
-- **Entrada por tendencia:** las condiciones tienen que cumplirse `trend_window = 3` barras seguidas. Pendientes de EMA 20 y EMA 50 positivas, CMF(32) ≥ 0,10, ADX(14) ≥ 14, y precio por encima de la EMA 124 cuando ADX > 30.
+- **Entrada por tendencia** (`_entry_veto` en `bot/signals.py`): las condiciones tienen que cumplirse `trend_window = 3` barras seguidas, todas con desigualdad estricta: ADX(14) > 14, EMA 20 > EMA 50, EMA 50 > EMA 124 (solo exigida cuando ADX > 30), CMF(32) > 0,10 y pendientes de EMA 20 y EMA 50 > 0.
 - **Vetos:** RSI(14) > 70 (sobrecompra); correlación > 0,70 con la cartera abierta; ADTV < 5 M$; ATR% de la cartera > 15 %; ATR% del activo > 3 %. Además, topes de concentración del 10 % por activo, 20 % por sector y 30 % por región.
 - **Precio de compra:** orden límite = cierre previo − k × rango medio High-Low, con k = 0,3, 0,6 o 1,0 según el ADX.
 - **Salidas:** stop = entrada × (1 − 1,5 × ATR%); TP1 a 2 × ATR% (se vende el 50 %); stop dinámico a 1,5 × ATR%; espejo bajista de la tendencia; sobrecompra RSI > 75; correlación > 0,85; cierre de emergencia si SPY cae > 3 % en un día.
@@ -76,12 +80,13 @@ Ninguna versión pasa los criterios de la Fase 2 (Sharpe OOS ≥ 0,8 y batir a l
 
 ### 4.2 Simplificación Lite (`config.LITE`)
 
-Se mantiene la entrada por tendencia (EMAs y ADX) y se desactiva todo lo demás: CMF, RSI, filtros de correlación, ATR% de cartera, descuento en el precio límite (k = 0), take-profit (`tp1_k = inf`) y puntuación Ck. El stop pasa a 3 × ATR% y es dinámico desde el día siguiente a la entrada (`trail_from_entry`). Topes de 25 % por activo, 50 % por sector y 60 % por región. ATR% máximo del 6 %. Sin regla overnight.
+Se mantiene la entrada por tendencia (ADX > 14, EMA 20 > EMA 50, pendientes > 0) con una diferencia: EMA 50 > EMA 124 se exige **siempre** (`adx_for_slow_ema = 0`). Siguen activos la salida por tendencia bajista (espejo de la entrada), el cierre de emergencia si SPY cae > 3 % en un día, el filtro ADTV ≥ 5 M$, el ATR% del activo ≤ 6 % y el modo de amplitud de mercado en el tamaño. Se desactiva todo lo demás: CMF, RSI, filtros de correlación, ATR% de cartera, descuento en el precio límite (k = 0), take-profit (`tp1_k = inf`) y puntuación Ck. El stop pasa a 3 × ATR% y es dinámico desde el día siguiente a la entrada (`trail_from_entry`). Topes de 25 % por activo, 50 % por sector y 60 % por región. Sin regla overnight.
 
 ### 4.3 Supuestos del backtest
 
 - **Momento de ejecución:** la decisión se toma con el cierre del día D y se ejecuta el día D+1. La orden límite se llena si el mínimo de D+1 toca el límite, al precio menor entre la apertura y el límite. Los stops y objetivos se escalan al precio de ejecución real.
-- **Pesimismo:** si la apertura salta por debajo del stop, la salida es a la apertura. Si en la misma barra se tocan el stop y el objetivo, gana el stop. Mark 3 añade la regla overnight de §5: si hay un hueco bajista mayor que k × ATR% (k = 0,8, o 0,7 tras fin de semana) cerca del stop, se sale a la apertura.
+- **Supuestos conservadores:** si la apertura salta por debajo del stop, la salida es a la apertura. Si en la misma barra se tocan el stop y el objetivo, gana el stop. Mark 3 añade la regla overnight de §5: si hay un hueco bajista mayor que k × ATR% (k = 0,8, o 0,7 tras fin de semana) cerca del stop, se sale a la apertura.
+- **Simplificaciones optimistas:** no se aplica stop el mismo día de la entrada; la orden límite se da por llena con solo tocar el precio (sin cola ni llenado parcial); la liquidez no invertida no rinde nada, pero el Sharpe se calcula con tipo libre de riesgo 0, lo que lo sobrevalora en años de tipos positivos; y no hay deslizamiento extra en huecos más allá de salir a la apertura. Por eso el backtest **no** es simplemente "pesimista".
 - **Costes:** `COST_PER_SIDE` = 0,05 % del nominal por lado (0,20 % en cripto), contando spread y comisión. Prueba de estrés con costes ×2.
 - **Referencias:** comprar y mantener con pesos iguales y momentum de 12 meses (largo si la rentabilidad de 252 días es > 0), las dos con rebalanceo mensual y sobre el mismo universo. En `report_lite_ib.md` las referencias también pagan `COST_PER_SIDE` sobre la rotación.
 
@@ -97,10 +102,10 @@ Se mantiene la entrada por tendencia (EMAs y ADX) y se desactiva todo lo demás:
 
 ### 4.5 Historial de revisión
 
-El código pasó revisiones adversariales que encontraron y corrigieron errores antes de dar cifras por buenas (commit `df01a75` y siguientes):
+El código pasó revisiones adversariales que encontraron y corrigieron errores antes de dar cifras por buenas (commits `df01a75`, `2f61fac` y siguientes):
 - **Regla overnight** mal aplicada en los huecos de apertura. Se corrigió para que solo actúe con un hueco bajista cerca del stop, con un factor distinto tras el fin de semana.
 - **Calendario de fin de semana:** las órdenes pendientes se perdían cuando un activo no cotizaba (cripto frente a ETFs). Ahora persisten hasta la siguiente barra de ese activo, y las métricas usan días de calendario.
-- **Inflación de las referencias:** las referencias se calculaban sin rellenar huecos y sin costes. Ahora se rellenan hacia delante y pagan costes de rotación (commit `2f61fac`), lo que evita comparar la estrategia con un listón irreal.
+- **Inflación de las referencias:** las referencias se calculaban sin rellenar huecos y sin costes. Ahora se rellenan hacia delante (commit `df01a75`) y pagan costes de rotación (commit `2f61fac`), lo que evita comparar la estrategia con un listón irreal.
 - Otros: stops escalados al precio de ejecución, correlación del mismo día, Monte Carlo con capitalización, exposición bruta, y un fallo del walk-forward al concatenar.
 
 Matiz: `report.md` (Mark 3) no incluye la nota de "referencias con costes" que sí lleva `report_lite_ib.md`, así que sus referencias podrían ser las de antes de ese cambio. El efecto de 0,05 % por lado en una rotación mensual es pequeño y no cambia la conclusión.
@@ -113,13 +118,15 @@ Matiz: `report.md` (Mark 3) no incluye la nota de "referencias con costes" que s
 
 | | CAGR | Vol | Sharpe | Caída máx. | Calmar | Operaciones | % ganadoras |
 |---|---|---|---|---|---|---|---|
-| Estrategia, dentro de muestra | 0,5 % | 2,8 % | 0,202 | −11,0 % | 0,048 | 1.910 | 59,4 % |
+| Estrategia, dentro de muestra | 0,5 % | 2,8 % | 0,202 | −11,0 % | 0,048 | 1.910* | 59,4 % |
 | Costes ×2, dentro de muestra | −0,2 % | 2,8 % | −0,057 | −12,5 % | −0,016 | 1.904 | 58,6 % |
 | **Estrategia OOS** | **2,5 %** | **4,5 %** | **0,557** | **−10,2 %** | 0,241 | 722 | 50,0 % |
 | Comprar y mantener OOS | 9,0 % | 13,4 % | 0,711 | −29,0 % | 0,310 | — | — |
 | Momentum 12 m OOS | 11,7 % | 14,1 % | 0,853 | −28,2 % | 0,413 | — | — |
 
-La métrica `exposure` dentro de muestra es 0,761, pero la **exposición bruta media es solo del 15,8 %** del capital: los filtros vetan casi todo. Con costes ×2 la estrategia pierde dinero dentro de muestra.
+\*Las 1.910 filas incluyen 561 salidas parciales TP1 (venta del 50 %) contadas como operaciones separadas (`reason = tp1` en `trades.csv`), así que las posiciones distintas son bastantes menos.
+
+La métrica `exposure` dentro de muestra es 0,761, pero la **exposición bruta media es solo del 15,8 %** del capital: los filtros vetan casi todo (fuera de muestra, con los parámetros elegidos por el walk-forward, sube al 34,2 %). Con costes ×2 la estrategia pierde dinero dentro de muestra.
 
 ### 5.2 Lite (universo IB, `results/report_lite_ib.md`)
 
@@ -160,11 +167,13 @@ Lite tiene una exposición bruta media del 69,5 % OOS (63,6 % dentro de muestra)
 - Mark 3: caída máxima −12,1 % / −6,5 % / −3,9 %; capital final 9.616 / 11.058 / 12.792 USD.
 - Lite: caída máxima −16,3 % / −10,1 % / −7,0 %; capital final 17.755 / 27.733 / 43.697 USD.
 
+Cuidado: el remuestreo es por operación y las encadena una tras otra, ignorando que en la realidad hay varias posiciones abiertas a la vez y correlacionadas. Por eso subestima las caídas: la caída máxima real dentro de muestra de Lite (−18,4 %) es peor que el percentil 5 simulado (−16,3 %).
+
 ### 5.7 Figuras (de `scripts/make_figures.py`)
 
 ![Capital OOS](img/a_equity_oos.png)
 
-*Figura (a). Capital fuera de muestra, rebasado a 10.000 el 2011-01-03, en escala logarítmica. Las referencias son las del universo IB (`equity_lite_ib.csv`). Mark 3 opera sobre el universo completo.*
+*Figura (a). Capital fuera de muestra, rebasado a 10.000 el 2011-01-03, en escala logarítmica. Las referencias son las del universo IB (`equity_lite_ib.csv`), comparables con Lite. Mark 3 opera sobre el universo completo; sus referencias propias (universo completo) tienen Sharpe OOS 0,711 y 0,853 (§5.1).*
 
 ![Drawdown](img/b_drawdown_oos.png)
 
@@ -226,40 +235,47 @@ CAGR máximo alcanzable: **5,9 % con L = 1,5**. Bootstrap con L = 1,5 (2.000 añ
 |---|---|---|---|---|---|---|---|---|
 | 1 | 2,5 % | 4,5 % | 0,56 | −10,2 % | −9,5 % | 0,0 % | No | — |
 | 2 | 4,8 % | 9,1 % | 0,56 | −19,6 % | −18,3 % | 0,0 % | No | — |
-| 3 | 6,9 % | 13,6 % | 0,56 | −28,1 % | −26,4 % | 3,9 % | No | 2023-02-24 |
-| 5 | 10,6 % | 22,7 % | 0,56 | −43,0 % | −40,7 % | 14,4 % | No | 2012-05-18 |
-| 8 | 12,7 % | 36,3 % | 0,51 | −62,4 % | −58,4 % | 20,3 % | Sí | 2011-11-17 |
-| 10 | 11,9 % | 45,4 % | 0,48 | −72,8 % | −67,7 % | 23,6 % | Sí | 2011-03-15 |
+| 3 | 6,7 % | 13,6 % | 0,55 | −28,2 % | −26,5 % | 3,9 % | No | 2023-02-24 |
+| 5 | 6,0 % | 22,7 % | 0,37 | −46,9 % | −43,1 % | 12,2 % | No | 2012-05-15 |
+| 8 | 3,2 % | 36,3 % | 0,27 | −68,2 % | −61,9 % | 16,8 % | Sí | 2011-09-27 |
+| 10 | 0,4 % | 45,4 % | 0,24 | −78,0 % | −71,1 % | 19,1 % | Sí | 2011-03-15 |
 
-CAGR máximo alcanzable: **12,7 % con L = 7,5**. Bootstrap con L = 7,5: P(año ≥ 50 %) = **17,6 %**, P(tocar el kill switch del −25 %) = **55,4 %**, año mediano 11,1 %. Con ninguna L se llega a un CAGR del 50 %.
+CAGR máximo alcanzable: **6,7 % con L = 3**. Bootstrap con L = 3: P(año ≥ 50 %) = **0,8 %**, P(tocar el kill switch del −25 %) = 1,2 %, año mediano 6,2 %. Exposición bruta media OOS supuesta: 0,342. Con ninguna L se llega a un CAGR del 50 %.
 
 ![Apalancamiento](img/d_leverage.png)
 
-*Figura (d). CAGR y caída máxima en función del apalancamiento constante, OOS (de `scenarios_*_oos.csv`).*
+*Figura (d). CAGR y caída máxima en función del apalancamiento constante, OOS (de `scenarios_*_oos.csv`). Las estrellas marcan el CAGR máximo de cada versión (Lite 5,9 % a ×1,5; Mark 3 6,7 % a ×3).*
 
-### 6.2 Por qué apalancar más no ayuda: el arrastre de la volatilidad
+### 6.2 Por qué apalancar más no ayuda: financiación y arrastre de la volatilidad
 
-La rentabilidad compuesta es, de forma aproximada, μ·L − ½·σ²·L² − coste de financiación·(L−1). El primer término crece en línea recta con L, pero la penalización por volatilidad crece con el cuadrado. Con el Sharpe de Lite (0,49) y su volatilidad (9,7 %), el máximo llega enseguida (L = 1,5) y a partir de ahí el CAGR cae: a ×5 ya es −3,2 %. Mark 3 tiene menos volatilidad (4,5 %, porque casi nunca está invertido), así que admite más palanca antes del máximo. Aun así, su tope es del 12,7 %. Para llegar al 50 % con apalancamiento razonable haría falta un Sharpe fuera de muestra muy por encima de 1 y estable, algo que no tenemos ni que tienen de media los fondos profesionales del sector (`PLAN.md` §2).
+La rentabilidad compuesta es, de forma aproximada, μ·L − ½·σ²·L² − r·max(0, L·e − 1), donde e es la exposición bruta media y r = 6 % la financiación. Hay dos frenos distintos:
+
+- **Financiación.** Como la estrategia no está invertida al 100 %, la palanca solo pide prestado cuando L·e > 1. En Lite (e ≈ 0,69) eso ocurre a partir de L ≈ 1,45, y desde ahí cada unidad extra de palanca paga un 6 % por el capital prestado mientras aporta un rendimiento esperado de solo ~4,8 % (μ ≈ CAGR + σ²/2): por eso el óptimo de Lite está en L ≈ 1,5. En Mark 3 (e ≈ 0,34) la financiación empieza en L ≈ 2,9, y por eso su óptimo está en L ≈ 3.
+- **Arrastre de la volatilidad.** Sin financiación, el óptimo limitado por la volatilidad sería L ≈ μ/σ² ≈ 0,048/0,0094 ≈ 5 para Lite. No es este término el que fija el máximo en ×1,5, aunque sí hunde el CAGR a palancas altas (Lite a ×5: −3,2 %).
+
+En ambos casos el tope (5,9 % y 6,7 %) queda lejísimos del 50 %. Para llegar al 50 % con apalancamiento razonable haría falta un Sharpe fuera de muestra muy por encima de 1 y estable, algo que no tenemos ni que tienen de media los fondos profesionales del sector (`PLAN.md` §2).
 
 ### 6.3 Límites regulatorios
 
 - CFDs para minoristas ESMA/FCA (`config.LEVERAGE_CAPS`): índices ×20, oro ×20, otras materias primas ×10, acciones ×5, cripto ×2.
-- ETFs en cuenta de margen IBKR UK: unos ×2 (**sin verificar**, `bot/scenarios.py`). Con ETFs UCITS, que es como está montado el bot, el apalancamiento de Mark 3 a ×7,5 no se puede conseguir. Haría falta pasar a CFDs (financiación diaria cara, `PLAN.md` §3) o a futuros.
+- ETFs en cuenta de margen IBKR UK: unos ×2 (**sin verificar**, `bot/scenarios.py`). Con ETFs UCITS, que es como está montado el bot, el óptimo de Mark 3 (×3) ya supera ese tope. Además, Mark 3 tal como se probó incluye cripto, que no está en el universo operable en IBKR UK. Haría falta pasar a CFDs (financiación diaria cara, `PLAN.md` §3) o a futuros.
 
 ### 6.4 Costes fijos en cuentas pequeñas (`docs/costes.md`, cifras sin verificar)
 
-AWS, datos de mercado, comisiones mínimas por orden y spread suman unos **730–1.340 €/año en una cuenta de 10.000 € (≈ 7–13 % del capital)**, unos 2–4 % en 50.000 € y unos 1,5–3 % en 100.000 €. Con una rentabilidad OOS bruta del 4,3 % (Lite), **una cuenta de menos de ~50.000 € probablemente pierda dinero neto**.
+AWS, datos de mercado y comisiones (Lite OOS ≈ 103 operaciones/año ≈ 207 órdenes/año) suman unos **810–1.440 €/año en una cuenta de 10.000 € (≈ 8–14 % del capital)**, ≈ 2–3 % en 50.000 € y ≈ 1,5–2 % en 100.000 €. El spread no se suma aquí porque el backtest ya lo cobra dentro de `COST_PER_SIDE`. Con una rentabilidad OOS bruta del 4,3 % (Lite), **una cuenta de menos de ~50.000 € probablemente pierda dinero neto**.
 
 ### 6.5 Conclusión de la sección
 
-Con la evidencia disponible, el 50 % anual **no se puede alcanzar**. Ni Lite ni Mark 3 llegan a ese CAGR con ningún apalancamiento, y el único escenario con una probabilidad apreciable de un año del 50 % (Mark 3 ×7,5, 17,6 %) viene con más del 50 % de probabilidad de activar el kill switch ese mismo año. Rango de expectativa razonable a día de hoy: **entre 2,5 % y 5,9 % anual bruto** (Mark 3 ×1 a Lite ×1,5), con caídas máximas de −10 % a −31 % según la versión y el apalancamiento (×1–×2) y antes de costes fijos. Esto solo vale si una versión supera la validación. Hoy ninguna lo hace.
+Con la evidencia disponible, el 50 % anual **no se puede alcanzar**. Ni Lite ni Mark 3 llegan a ese CAGR con ningún apalancamiento; el mejor bootstrap (Mark 3 ×3) da un 0,8 % de probabilidad de un año ≥ 50 %.
+
+**Expectativa razonable (sin apalancar, antes de costes fijos):** Lite OOS 4,3 % anual con caída máx. −14,4 %; Mark 3 OOS 2,5 % con caída máx. −10,2 %. La incertidumbre es grande: el estadístico t del Sharpe es ≈ Sharpe × √años ≈ 0,485 × √15,9 ≈ **1,9** para Lite y 0,557 × √15,9 ≈ **2,2** para Mark 3, **antes** de corregir por el número de variantes probadas (§7), así que no se puede descartar un Sharpe real cercano a cero. Además, Mark 3 tal como se probó no se puede operar en IBKR UK (incluye cripto), y la cifra de Lite es optimista por el sesgo de diseño señalado en el §1. No damos un rango con palanca porque elegirlo a la vista de estas tablas sería otro ajuste a posteriori. Hoy ninguna versión supera la validación.
 
 ---
 
 ## 7. Riesgos
 
 1. **Riesgo de modelo:** las reglas son heurísticas del documento Mark 3, no salen de un modelo estadístico. El walk-forward elige entre 6–8 combinaciones, que no es lo mismo que validar la arquitectura de las reglas.
-2. **Sobreajuste y sesgo de selección:** Lite se diseñó **después** de ver que Mark 3 fallaba, y su universo se acotó después a los ETFs operables. Cada intento adicional infla el mejor Sharpe observado. El *Deflated Sharpe Ratio* (Bailey y López de Prado, 2014) corrige el Sharpe por el número de pruebas y por la no normalidad. Aplicado aquí, el 0,485 de Lite valdría todavía menos. No lo hemos calculado.
+2. **Sobreajuste y sesgo de selección:** Lite se diseñó **después** de ver que Mark 3 fallaba, inspirado en variantes de Mark 3 evaluadas sobre toda la muestra 2007–2026 (`c_noTP_stop3`, `d_c+wider_caps` en `report.md`, que incluyen el periodo OOS); el walk-forward solo protege la elección entre sus 6 combinaciones, no esa decisión de diseño, y su universo se acotó después a los ETFs operables. Cada intento adicional infla el mejor Sharpe observado. El *Deflated Sharpe Ratio* (Bailey y López de Prado, 2014) corrige el Sharpe por el número de pruebas y por la no normalidad. Aplicado aquí, el 0,485 de Lite valdría todavía menos. No lo hemos calculado.
 3. **Régimen:** el periodo OOS (2011–2026) fue muy alcista para la renta variable de EE. UU. (comprar y mantener: 33,7 % en 2025). Una estrategia solo larga y con filtros queda por detrás en ese régimen y puede comportarse de otra forma en uno distinto.
 4. **Ejecución:** los UCITS tienen spreads más anchos y menos volumen que los proxies de EE. UU. El mapa de tickers está sin verificar, dos líneas se negocian en Xetra (IBIS2) y el resto en LSE, con divisa por confirmar, y el tamaño de las posiciones ignora el tipo de cambio (`docs/research.md`).
 5. **Operativo:** IB Gateway con reinicios diarios y 2FA, un servidor en la nube y la dependencia de yfinance para las señales. Un fallo de datos o una sesión caída puede dejar posiciones sin stop. Hay kill switch (−25 % desde máximos, −5 % en un día) y reconciliación, pero no se han probado en vivo.
@@ -316,11 +332,11 @@ Con la evidencia disponible, el 50 % anual **no se puede alcanzar**. Ni Lite ni 
 python -m bot.validation                                  # Mark 3, universo completo -> results/report.md, equity.csv, trades.csv
 python -m bot.validation --strategy lite --universe ib    # Lite -> results/report_lite_ib.md, equity_lite_ib.csv, trades_lite_ib.csv
 python -m bot.scenarios --equity results/equity_lite_ib.csv --column oos_strategy --label lite_ib_oos --exposure 0.69 --financing 0.06
-python -m bot.scenarios --equity results/equity.csv --column oos_strategy --label mark3_oos --exposure 0.16 --financing 0.06
+python -m bot.scenarios --equity results/equity.csv --column oos_strategy --label mark3_oos --exposure 0.342 --financing 0.06
 python scripts/make_figures.py                            # figuras -> docs/img/ (requiere matplotlib, solo para desarrollo)
 ```
 
-Las exposiciones (0,69 y 0,16) y la financiación (6,0 %) son las que aparecen en la línea "Assumptions" de cada `scenarios_*.md`.
+Las exposiciones (0,69 y 0,342) y la financiación (6,0 %) son las que aparecen en la línea "Assumptions" de cada `scenarios_*.md`.
 
 ### 9.3 Glosario
 

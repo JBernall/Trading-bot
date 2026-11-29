@@ -2,7 +2,7 @@
 
 Estimación orientativa de lo que cuesta tener el bot funcionando (servidor + broker + operativa). Las cifras de IBKR y las de AWS no se han comprobado hoy en las webs oficiales: todas las marcadas **(sin verificar)** hay que confirmarlas en la web del proveedor antes de decidir. Tipos de cambio supuestos: 1 £ ≈ 1,17 €, 1 $ ≈ 0,92 € (sin verificar).
 
-> **Idea clave:** casi todos los costes son **fijos** (servidor, datos, comisión mínima por orden). Pesan muchísimo en una cuenta pequeña. Con 10.000 € los costes pueden comerse **7–13 % del capital al año**, más que la rentabilidad del backtest (0,5–4 % anual).
+> **Idea clave:** casi todos los costes son **fijos** (servidor, datos, comisión mínima por orden). Pesan muchísimo en una cuenta pequeña. Con 10.000 € los costes pueden comerse **8–14 % del capital al año**, más que la rentabilidad del backtest (0,5–4,3 % anual).
 
 ---
 
@@ -44,17 +44,19 @@ Un *Savings Plan* de 1 año reduce la parte de EC2 en ~⅓ (sin verificar).
 
 **Frecuencia** (de `results/`):
 - **Mark 3:** 1.910 operaciones en ~19,4 años (2007-07 → 2026-11) ≈ **98 operaciones/año**. Posición media ≈ 6,7 % del capital (mediana 530 $ sobre 10.000 $).
-- **Lite:** ~1.450 operaciones en 19 años en universo ib ≈ **75 operaciones/año** (cifra facilitada, no recalculada aquí). Supuesto: posición media ≈ 10 % del capital (Lite tiene más exposición).
+- **Lite:** walk-forward OOS 1.644 operaciones en 15,9 años (2011-01-03 → 2026-11-27, `report_lite_ib.md`) ≈ **103 operaciones/año**; con parámetros por defecto (`trades_lite_ib.csv`) serían 1.452 en 19,4 años ≈ 75/año. Usamos la cifra OOS. Supuesto: posición media ≈ 10 % del capital (Lite tiene más exposición).
 
-Cada operación del informe implica aproximadamente **1,8 órdenes** (entrada + salida; las tomas parciales comparten entrada). Supuesto: **Lite ≈ 140 órdenes/año**, **Mark 3 ≈ 180 órdenes/año**.
+En Mark 3 cada fila del informe implica aproximadamente **1,8 órdenes** (las 561 salidas parciales TP1 son filas propias que comparten entrada) → **≈ 180 órdenes/año**. Lite no tiene take-profit: cada operación = entrada + salida = 2 órdenes → **Lite ≈ 207 órdenes/año**.
 
-**Lite (estrategia por defecto), 140 órdenes/año, orden media = 10 % del capital:**
+**Spread:** el backtest ya cobra `COST_PER_SIDE` = 0,05 % por lado, que incluye el spread. La columna de spread de abajo es solo informativa para comparar con lo que paga el backtest; **no** hay que restarla otra vez de la rentabilidad del backtest (sería contarla dos veces). Por eso el total del §6 no la incluye.
+
+**Lite, ≈ 207 órdenes/año, orden media = 10 % del capital:**
 
 | Cuenta | Orden media | Comisión fija / año | Comisión escalonada / año | Spread (0,03–0,10 % por orden) / año |
 |---|---|---|---|---|
-| 10.000 € | 1.000 € | 140 × 3,5 € = **490 € (4,9 %)** | 140 × ~1,8 € = **~250 € (2,5 %)** | 40–140 € (0,4–1,4 %) |
-| 50.000 € | 5.000 € | 140 × 3,5 € = **490 € (1,0 %)** | 140 × ~3,1 € = **~430 € (0,9 %)** | 200–700 € (0,4–1,4 %) |
-| 100.000 € | 10.000 € | 140 × 5,0 € = **700 € (0,7 %)** | 140 × ~5,6 € = **~790 € (0,8 %)** | 400–1.400 € (0,4–1,4 %) |
+| 10.000 € | 1.000 € | 207 × 3,5 € = **~725 € (7,2 %)** | 207 × ~1,8 € = **~375 € (3,7 %)** | 60–210 € (0,6–2,1 %), ya en el backtest |
+| 50.000 € | 5.000 € | 207 × 3,5 € = **~725 € (1,4 %)** | 207 × ~3,1 € = **~640 € (1,3 %)** | 310–1.035 € (0,6–2,1 %), ya en el backtest |
+| 100.000 € | 10.000 € | 207 × 5,0 € = **~1.035 € (1,0 %)** | 207 × ~5,6 € = **~1.160 € (1,2 %)** | 620–2.070 € (0,6–2,1 %), ya en el backtest |
 
 **Mark 3, 180 órdenes/año, orden media = 6,7 % del capital:**
 
@@ -80,7 +82,7 @@ Conclusión: en cuentas pequeñas elegid el plan **escalonado** (mínimo por ord
 
 ## 5. Fiscalidad en Reino Unido (orientativo, no es asesoramiento)
 
-Para residentes fiscales en Reino Unido, las ganancias al vender ETFs tributan por **Capital Gains Tax (CGT)** por encima de la exención anual (muy reducida en los últimos años; sin verificar el importe actual). Es importante que cada ETF UCITS tenga **"reporting fund status"** ante HMRC: si no lo tiene, las ganancias se gravan como **renta** (tipo marginal del impuesto sobre la renta) en lugar de como plusvalía, y además hay que declarar la renta "reportada" de los fondos de acumulación aunque no se cobre. Con ~75–100 operaciones al año habrá muchas ventas que declarar (y reglas de *bed and breakfasting* de 30 días). Si sois residentes en otro país (por ejemplo España), aplica su normativa. Consultad con un asesor fiscal antes de operar con dinero real.
+Para residentes fiscales en Reino Unido, las ganancias al vender ETFs tributan por **Capital Gains Tax (CGT)** por encima de la exención anual (muy reducida en los últimos años; sin verificar el importe actual). Es importante que cada ETF UCITS tenga **"reporting fund status"** ante HMRC: si no lo tiene, las ganancias se gravan como **renta** (tipo marginal del impuesto sobre la renta) en lugar de como plusvalía, y además hay que declarar la renta "reportada" de los fondos de acumulación aunque no se cobre. Con ~100 operaciones al año habrá muchas ventas que declarar (y reglas de *bed and breakfasting* de 30 días). Si sois residentes en otro país (por ejemplo España), aplica su normativa. Consultad con un asesor fiscal antes de operar con dinero real.
 
 ---
 
@@ -90,12 +92,13 @@ Para residentes fiscales en Reino Unido, las ganancias al vender ETFs tributan p
 |---|---|---|---|
 | AWS | 380–480 € | 380–480 € | 380–480 € |
 | Datos de mercado | 60–180 € | 60–180 € | 60–180 € |
-| Comisiones | 250–490 € | 430–490 € | 700–790 € |
-| Spread (coste implícito) | 40–140 € | 200–700 € | 400–1.400 € |
+| Comisiones (207 órdenes/año) | 375–725 € | 640–725 € | 1.035–1.160 € |
 | Conversión de divisa | 0–50 € | 0–50 € | 0–50 € |
-| **Total / año** | **≈ 730–1.340 €** | **≈ 1.070–1.900 €** | **≈ 1.540–2.900 €** |
-| **% del capital / año** | **≈ 7–13 %** | **≈ 2–4 %** | **≈ 1,5–3 %** |
-| Equivalente mensual | ≈ 60–110 € | ≈ 90–160 € | ≈ 130–240 € |
+| **Total / año** | **≈ 810–1.440 €** | **≈ 1.080–1.440 €** | **≈ 1.480–1.870 €** |
+| **% del capital / año** | **≈ 8–14 %** | **≈ 2–3 %** | **≈ 1,5–2 %** |
+| Equivalente mensual | ≈ 70–120 € | ≈ 90–120 € | ≈ 120–155 € |
+
+El spread no aparece porque ya está descontado en la rentabilidad del backtest (`COST_PER_SIDE`); estos son costes **adicionales** a ella.
 
 Durante el **paper trading** solo se pagan AWS y los datos de mercado: **≈ 40–55 € al mes**.
 
