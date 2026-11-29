@@ -117,7 +117,7 @@ def report(eq, label, levels=(1, 2, 3, 5, 8, 10), target=0.5, **kw):
         fmt[c] = (fmt[c] * 100).map("{:.1f}%".format)
     fmt["sharpe"] = fmt["sharpe"].map("{:.2f}".format)
     lines = [f"# Leverage scenarios: {label} ({eq.name}, {eq.index[0].date()} to {eq.index[-1].date()})", "",
-             f"Financing {config.FINANCING_ANNUAL:.0%}/yr on borrowed part; daily rebalanced; "
+             f"Financing {kw.get('financing', config.FINANCING_ANNUAL):.1%}/yr on borrowed part; daily rebalanced; "
              "approximation (real path with stops/margin calls/gaps is worse).", "",
              "| L | " + " | ".join(fmt.columns) + " |", "|---" * (len(fmt.columns) + 1) + "|",
              *[f"| {L} | " + " | ".join(map(str, row)) + " |" for L, row in fmt.iterrows()], "",
