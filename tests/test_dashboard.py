@@ -33,15 +33,17 @@ def test_with_db(env):
     con = sqlite3.connect(env / "bot.db")
     con.executescript(SCHEMA + "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);")
     con.execute("INSERT INTO meta VALUES('last_run', ?)", (json.dumps(
-        {"ts": "2026-11-27T22:00:00", "status": "ok", "mode": "dry-run", "equity": 10500, "strategy": "x"}),))
+        {"ts": "2026-11-27T22:00:00", "date": "2026-11-27", "orders": 3, "status": "ok", "mode": "dry-run", "equity": 10500, "strategy": "x"}),))
     con.execute("INSERT INTO positions VALUES('AAPL', 10, 100, '2026-11-01', 90, 120, 0, 1)")
     con.executemany("INSERT INTO equity VALUES(?,?,?)", [("2026-11-26", 10000, 0), ("2026-11-27", 10500, 0)])
     con.execute("INSERT INTO decisions(date,ticker,action,detail) VALUES('2026-11-27','AAPL','buy','signal')")
     con.execute("INSERT INTO events(ts,level,message) VALUES('2026-11-27T22:00','info','run ok')")
     con.commit()
     con.close()
-    labels = [m.label for m in run().metric]
-    assert "Capital" in labels and "Posiciones abiertas" in labels
+    metrics = {m.label: m.value for m in run().metric}
+    assert "Capital" in metrics and "Posiciones abiertas" in metrics
+    last = metrics["Última ejecución"]
+    assert last.startswith("hace ") and last.endswith(" · 2026-11-27 · 3 órdenes")
 
 
 def test_kill_badge(env):

@@ -104,3 +104,41 @@ def test_watchdog(tmp_path, monkeypatch, notes):
     _hb(db, "2026-04-07")
     assert watchdog.main(["--db", db]) == 0
     assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1
+
+
+def test_partial_bar_ignored_intraday(setup, monkeypatch):
+    """15:00 London on a session day: today's (partial) bar is dropped, yesterday is processed."""
+    db, broker = setup
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-07 15:00", tz="Europe/London")
+                        .tz_convert("America/New_York"))
+    seen = {}
+    monkeypatch.setattr(runner.signals, "plan_day", lambda frames, d, *a: _empty_plan(seen, frames, d))
+    assert runner.main(["--execute", "--db", db], broker=broker) == 0
+    assert seen["d"] == pd.Timestamp("2026-01-06")
+    assert all(df.index[-1] <= pd.Timestamp("2026-01-06") for df in seen["frames"].values())
+    assert State(db).get_meta("last_processed") == "2026-01-06"
+
+
+def _empty_plan(seen, frames, d):
+    from bot.contracts import DayPlan
+    seen.update(d=d, frames=frames)
+    return DayPlan(d, "aggressive")
+
+
+def test_expected_session_close_buffer():
+    ny = lambda s: pd.Timestamp(s, tz="America/New_York")
+    assert runner.expected_session(ny("2026-01-07 16:05")) == pd.Timestamp("2026-01-06")
+    assert runner.expected_session(ny("2026-01-07 16:20")) == pd.Timestamp("2026-01-07")
+    assert runner.expected_session(ny("2026-11-27 13:20")) == pd.Timestamp("2026-11-27")  # early close 13:00
+
+
+def test_connect_failure_exit_1_heartbeat(setup, monkeypatch, notes):
+    db, _ = setup
+    monkeypatch.setenv("BOT_MODE", "execute")
+
+    def boom(*a, **k):
+        raise ConnectionError("IB gateway h:4004 unreachable after 1 attempts")
+    monkeypatch.setattr(runner, "IBBroker", boom)
+    assert runner.main(["--db", db]) == 1
+    lr = last_run(db)
+    assert lr["status"] == "error" and "connect failed" in lr["message"]

@@ -36,6 +36,10 @@ mountpoint -q "$DATA" && touch "$DATA/.mounted"
 if [ ! -d "$APP/.git" ]; then
   git clone --branch "${repo_ref}" "${repo_url}" "$APP"
 fi
+# SSM session user (ssm-user) must cd/read the repo; secrets stay private. `docker compose` still needs sudo.
+chmod 755 "$APP"
+if [ -d "$APP/secrets" ]; then chmod 700 "$APP/secrets"; fi
+if [ -f "$APP/.env" ]; then chmod 600 "$APP/.env"; fi
 install -d -m 755 "$APP/bin"
 install -m 700 -o root -g root "$APP/deploy/refresh-secrets.sh" "$APP/bin/refresh-secrets.sh"
 

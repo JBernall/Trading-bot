@@ -100,12 +100,25 @@ resource "aws_security_group" "bot" {
     }
   }
 
+  # Port 80 is world-open: Let's Encrypt HTTP-01 validation comes from unknown IPs. Caddy serves only
+  # ACME challenges and HTTP->HTTPS redirects there; the dashboard (443) stays limited to allowed_cidrs.
   dynamic "ingress" {
-    for_each = local.public ? [80, 443] : []
+    for_each = local.public ? [80] : []
     content {
-      description = "Caddy"
-      from_port   = ingress.value
-      to_port     = ingress.value
+      description = "Caddy ACME HTTP-01 + redirect"
+      from_port   = 80
+      to_port     = 80
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+
+  dynamic "ingress" {
+    for_each = local.public ? [443] : []
+    content {
+      description = "Caddy HTTPS"
+      from_port   = 443
+      to_port     = 443
       protocol    = "tcp"
       cidr_blocks = var.allowed_cidrs
     }
