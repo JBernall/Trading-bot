@@ -161,3 +161,20 @@ Lectura: sin look-ahead y contabilidad cuadrada (revisión Opus). El walk-forwar
 Siguiente paso recomendado (§7 "simplificar, no añadir"): versión reducida (tendencia + stop ancho, sin TP1, menos filtros, más exposición) y re-validar contra momentum 12 m. Paper trading en IBKR solo con una variante que pase la Fase 2.
 
 Pendiente de verificar en cuenta paper IBKR: tickers UCITS (`docs/research.md`), divisa base, suscripciones de datos LSE/Xetra.
+
+### 10.1 Mark 3 Lite (2026-11-29)
+
+Versión simplificada (solo tendencia EMA+ADX, sin TP, trailing 3×ATR desde la entrada, sin filtros CMF/RSI/correlación/Ck, topes 25/50/60 %), validada sobre el universo operable en IBKR UK (22 ETFs, sin cripto/UNG/DBA/FX) y con referencias que pagan costes.
+
+| Fuera de muestra 2011–2026 | CAGR | Vol | Sharpe | Max DD |
+|---|---|---|---|---|
+| Lite | 4,3 % | 9,7 % | 0,49 | −14,4 % |
+| Mark 3 (universo completo) | 2,5 % | 4,5 % | 0,56 | −10,2 % |
+| Comprar y mantener | 8,7 % | 14,1 % | 0,66 | −31,4 % |
+| Momentum 12 m | 8,4 % | 14,1 % | 0,64 | −26,8 % |
+
+Fase 2: **NO PASA** (Sharpe < 0,8; no bate referencias). Estable ±20 % y ≥200 operaciones sí.
+
+Escenarios de apalancamiento (`python -m bot.scenarios`, financiación 6 % solo sobre lo prestado): máximo alcanzable Lite 5,9 % anual a 1,5×; Mark 3 12,7 % a 7,5× con caída −62 %. **50 % anual no alcanzable con la evidencia actual.** Detalle en `docs/paper.md`.
+
+Decisión pendiente de los dueños: paper trading de Lite como prueba operativa (no de rentabilidad), o seguir investigando (micro-futuros, más mercados, volatility targeting).
