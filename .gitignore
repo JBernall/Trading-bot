@@ -12,3 +12,5 @@ infra/.terraform/
 infra/*.tfstate*
 infra/terraform.tfvars
 data/
+.env.*
+!.env.example
