@@ -7,3 +7,7 @@ results/
 .env
 .claude/worktrees/
 results_full.log
+secrets/
+infra/.terraform/
+infra/*.tfstate*
+infra/terraform.tfvars

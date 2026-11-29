@@ -42,11 +42,20 @@ DOMAIN=${domain}
 TZ=Europe/London
 BOTDATA_DIR=/srv/botdata
 EOF
+ssm() { aws ssm get-parameter --region "$REGION" --with-decryption --name "/trading-bot/$1" --query Parameter.Value --output text; }
 %{ for name in secret_names ~}
-echo "${name}=$(aws ssm get-parameter --region "$REGION" --with-decryption --name /trading-bot/${name} --query Parameter.Value --output text)" >> "$ENV_TMP"
+%{ if name != "TWS_PASSWORD" ~}
+echo "${name}=$(ssm ${name})" >> "$ENV_TMP"
+%{ endif ~}
 %{ endfor ~}
 install -m 600 -o root -g root "$ENV_TMP" "$APP/.env"
 rm -f "$ENV_TMP"
+
+# TWS password goes to the docker secret file the compose expects (not .env); containers run as uid 1000.
+mkdir -p "$APP/secrets"
+ssm TWS_PASSWORD | tr -d '\n' > "$APP/secrets/tws_password.txt"
+chown -R 1000:1000 "$APP/secrets" "$DATA"
+chmod 700 "$APP/secrets"; chmod 600 "$APP/secrets/tws_password.txt"
 
 # --- systemd unit: compose up on boot ---
 PROFILE=""
