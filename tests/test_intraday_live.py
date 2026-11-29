@@ -639,12 +639,12 @@ def test_cfd_commission_minimum_and_cost_bp(env):
     t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 5_000.0, 500.0
     assert t.market(20, 500.0, "entry") == 20
     assert t.costs == [pytest.approx(1.0)] and t.cash == pytest.approx(-20 * 500.0 - 1.0)
-    assert t.max_cost_bp == 1.5
-    t.st.set_meta("intraday_costs", json.dumps([{"date": f"d{i}", "bp": 1.2, "n": 2} for i in range(25)]))
+    assert t.max_cost_bp == 2.5
+    t.st.set_meta("intraday_costs", json.dumps([{"date": f"d{i}", "bp": 2.1, "n": 2} for i in range(25)]))
     SENT.clear()
     t.record_costs()
-    assert not any("COST ALERT" in m for m in SENT)       # ~1.2 bp < 1.5 default for QQQ_CFD
-    t.max_cost_bp = 1.0
+    assert not any("COST ALERT" in m for m in SENT)       # ~2.1 bp ($1 min at 1x, no slip) < 2.5 default
+    t.max_cost_bp = 2.0
     t.record_costs()
     assert any("COST ALERT" in m for m in SENT)
 
@@ -667,7 +667,8 @@ def test_cfd_main_session_and_flatten(env, monkeypatch):
     b = FakeCFD(cash=5_000.0, price=px)
     rc, hb = run_main(env, monkeypatch, b, hist, trend_day(px, slope=4.0), sleep_min=5)
     assert rc == 0 and hb["status"] == "ok" and b.p == 0
-    assert b.mkt and all(abs(q) <= 5_000 // 94 for q, *_ in b.mkt)   # 5k / ~96 at 1x: whole shares, flat at close
+    assert b.mkt and all(abs(q) <= 2 * 5_000 // 94 for q, *_ in b.mkt)   # default 2x: whole shares, flat at close
+    assert max(abs(q) for q, *_ in b.mkt) > 5_000 // 94
     assert all(o.key == FakeCFD.key for o in b.all)
 
 
@@ -744,3 +745,155 @@ def test_adapter_cfd_data_from_stock_orders_to_cfd(monkeypatch):
     # the flatten-only job (front=False) still qualifies the CFD to filter by conId, but requests no data
     f = live.IBRunner(live.QQQ_CFD, client_id=3, front=False)
     assert f.key == 777 and f.data_contract is None
+
+
+
+# ------------------------------------------------------------------------- review round: CFD hardening
+class ForeignCancelBroker(FakeCFD):
+    """IB semantics for a non-placing client: cancel() of the runner's orders is never confirmed;
+    global_cancel() cancels everything (any client)."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.cancel_delay, self.global_cancels = None, 0
+
+    def global_cancel(self):
+        self.global_cancels += 1
+        for o in self.all:
+            if o.st not in live.DONE:
+                o.st = "Cancelled"
+
+
+def _refuse_runner(fake):
+    def connect(cid):
+        if cid == 2:
+            raise ConnectionError("clientId 2 already in use?")
+        return fake
+    return connect
+
+
+def _flat_job(env, monkeypatch, connect, at="15:57", day=DAY):
+    monkeypatch.setenv("INTRADAY_ENABLED", "yes")
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "QQQ_CFD")
+    clock = {"t": pd.Timestamp(f"{day} {at}", tz=ET)}
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        clock["t"] += pd.Timedelta(seconds=s)
+    rc = live.flatten_only(now_fn=lambda: clock["t"], connect=connect, sleep_fn=sleep)
+    hb = json.loads(State(str(env / "bot.db")).get_meta("last_run_intraday_flat"))
+    return rc, hb, sleeps, clock["t"]
+
+
+def test_flatten_only_uses_runner_client_id_after_runner_leaves(env, monkeypatch):
+    fake = FakeCFD(pos=12)
+    stp = fake.stop(12, 90.0)
+    ids = []
+
+    def connect(cid):
+        ids.append(cid)
+        if len(ids) <= 3:
+            raise ConnectionError("clientId 2 already in use?")
+        return fake
+    rc, hb, sleeps, _ = _flat_job(env, monkeypatch, connect)
+    assert ids == [2, 2, 2, 2] and sleeps == [15, 15, 15]
+    assert rc == 0 and fake.p == 0 and stp.st == "Cancelled" and hb["status"] == "ok"
+
+
+def test_flatten_only_fallback_global_cancel_at_deadline(env, monkeypatch):
+    fake = ForeignCancelBroker(pos=12)
+    stp = fake.stop(12, 90.0)
+    rc, hb, sleeps, end = _flat_job(env, monkeypatch, _refuse_runner(fake))
+    assert end >= pd.Timestamp(f"{DAY} 15:59", tz=ET) and set(sleeps) == {15}
+    assert fake.global_cancels == 1 and stp.st == "Cancelled" and fake.p == 0
+    assert rc == 1 and hb["status"] == "error" and "reqGlobalCancel" in hb["message"]
+    assert any("CRITICAL" in m and "daily bot" in m for m in SENT)
+    # half-day: deadline 12:59
+    fake2 = ForeignCancelBroker(pos=3)
+    rc, _, _, end = _flat_job(env, monkeypatch, _refuse_runner(fake2), at="12:56", day="2025-11-28")
+    assert pd.Timestamp("2025-11-28 12:59", tz=ET) <= end < pd.Timestamp("2025-11-28 13:00", tz=ET)
+    assert fake2.p == 0 and fake2.global_cancels == 1
+
+
+def test_flatten_only_no_close_while_stop_still_working(env, monkeypatch):
+    fake = ForeignCancelBroker(pos=12)
+    stp = fake.stop(12, 90.0)
+    fake.global_cancel = lambda: None                 # global cancel not effective
+    rc, hb, *_ = _flat_job(env, monkeypatch, _refuse_runner(fake))
+    assert rc == 1 and fake.p == 12 and not fake.mkt and stp.st == "Submitted"
+    assert "reverse position" in hb["message"]
+
+
+def _cfd_trader(env):
+    hist, px = history()
+    fake = FakeCFD(cash=5_000.0, price=px)
+    t = new_trader(env, fake, max_c=1000, inst=live.QQQ_CFD)
+    assert t.start(hist, *live.session_times(DAY)) is None
+    return t, fake, px
+
+
+def test_rejected_disaster_stop_flattens_immediately(env):
+    t, fake, px = _cfd_trader(env)
+
+    def stop(pos, price):
+        o = Order(-pos, "STP", fake.key, price)
+        o.st = "Inactive"
+        fake.all.append(o)
+        return o
+    fake.stop = stop
+    fake.reject_reason = lambda h: "201 Order rejected"
+    t.market(40, px, "entry")
+    assert not t.place_stop(fake.p, px)
+    assert fake.p == 0 and t.halted and t.hb["status"] == "error"
+    assert any("CRITICAL" in m and "NOT working" in m and "201" in m for m in SENT)
+
+
+def test_stop_without_working_order_flattens(env):
+    t, fake, px = _cfd_trader(env)
+    fake.open_orders = lambda: []                    # IB lost/never acknowledged the stop
+    t.market(40, px, "entry")
+    assert not t.place_stop(fake.p, px)
+    assert fake.p == 0 and t.hb["status"] == "error"
+
+
+def test_accepted_stop_is_ok(env):
+    t, fake, px = _cfd_trader(env)
+    t.market(40, px, "entry")
+    assert t.place_stop(fake.p, px) and fake.p == 40 and t.hb["status"] == "ok"
+
+
+def test_rejected_short_blocks_direction_alerts_once(env):
+    t, fake, px = _cfd_trader(env)
+    orig = fake.market
+
+    def market(qty, key=None):
+        if qty < 0 and fake.p == 0:                 # short CFD rejected: ib_async marks it Cancelled, 0 filled
+            o = Order(qty, "MKT", fake.key)
+            o.st = "Cancelled"
+            fake.all.append(o)
+            return o
+        return orig(qty, key)
+    fake.market = market
+    fake.reject_reason = lambda h: "201 short not allowed"
+    assert t.market(-10, px, "entry") == 0 and t.market(-10, px, "entry") == 0
+    rej = [o for o in fake.all if o.kind == "MKT" and o.st == "Cancelled"]
+    assert len(rej) == 1 and t.blocked == {-1}
+    assert sum("REJECTED" in m for m in SENT) == 1 and "short not allowed" in t.hb["message"]
+    assert t.market(10, px, "entry") == 10          # the other direction still works
+    assert t.market(-10, px, "exit") == -10         # closing a long is never blocked
+
+
+def test_cfd_defaults_leverage_and_cost_alert():
+    assert live.QQQ_CFD.default_leverage == 2 and live.MNQ_FUT.default_leverage == 1
+    assert live.QQQ_CFD.cost_alert_bp == 2.5 and live.MNQ_FUT.cost_alert_bp == 0.6
+
+
+def test_commission_currency_converted_or_unknown():
+    from types import SimpleNamespace as NS
+    a = live.IBRunner.__new__(live.IBRunner)
+    a.base = NS(fx=lambda c: {"GBP": 0.8}.get(c))   # 0.8 GBP per USD
+    rep = lambda ccy: NS(fills=[NS(commissionReport=NS(execId="e1", commission=0.8, currency=ccy))])
+    assert a.commission(rep("USD")) == pytest.approx(0.8)
+    assert a.commission(rep("")) == pytest.approx(0.8)
+    assert a.commission(rep("GBP")) == pytest.approx(1.0)
+    assert a.commission(rep("CHF")) is None          # no rate -> unknown, excluded from the cost average

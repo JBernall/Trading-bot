@@ -52,7 +52,8 @@ services:
       TWOFA_TIMEOUT_ACTION: restart
       RELOGIN_AFTER_TWOFA_TIMEOUT: "yes"
       AUTO_RESTART_TIME: "11:59 PM"
-      # client id 3 = intraday flatten-only job: as master it can see/cancel the runner's (id 2) orders
+      # client id 3 = intraday flatten-only fallback. Master only lets it SEE the runner's (id 2) orders, not cancel
+      # them: the job connects as id 2 instead and uses id 3 + reqGlobalCancel only as last resort. Harmless.
       TWS_MASTER_CLIENT_ID: "3"
       TIME_ZONE: Europe/London
     secrets: [tws_password]
@@ -79,7 +80,7 @@ services:
       IB_CLIENT_ID_INTRADAY: ${IB_CLIENT_ID_INTRADAY:-2}
       IB_CLIENT_ID_INTRADAY_FLAT: ${IB_CLIENT_ID_INTRADAY_FLAT:-3}
       INTRADAY_ENABLED: ${INTRADAY_ENABLED:-no}
-      INTRADAY_LEVERAGE: ${INTRADAY_LEVERAGE:-1}
+      INTRADAY_LEVERAGE: ${INTRADAY_LEVERAGE:-}          # empty = instrument default (2 QQQ_CFD, 1 MNQ)
       INTRADAY_INSTRUMENT: ${INTRADAY_INSTRUMENT:-QQQ_CFD}
       INTRADAY_MAX_SHARES: ${INTRADAY_MAX_SHARES:-1000}
       INTRADAY_MAX_COST_BP: ${INTRADAY_MAX_COST_BP:-}

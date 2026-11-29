@@ -1,7 +1,11 @@
 """Paper-trading runner for the noise-area strategy on a QQQ CFD or MNQ (IBKR).
 
     python -m bot.intraday.live                 # the session runner (cron 09:25 ET)
-    python -m bot.intraday.live --flatten-only  # safety net (cron 15:57 and 12:57 ET): cancel MNQ orders, flatten
+    python -m bot.intraday.live --flatten-only  # safety net (cron 15:57 and 12:57 ET): cancel orders, flatten
+
+Viability (results/report_small_account.md, walk-forward OOS 2019-26, $1 minimum CFD commission): at $5k the QQQ
+CFD is NOT viable: Sharpe 0.11 at 1x and 0.61 at 2x, cost drag ~9 %/yr. Minimum ~$10k at 2x (Sharpe 0.95). At $5k
+run it on PAPER only, to gather execution evidence (fills, slippage, real commissions, rejections).
 
 Signals = `bot.intraday.backtest.NoiseArea` itself, called on completed 5-min bars of today with past sessions as
 history, and strategy exits are **check-only** exactly like the backtest (trailing band/VWAP exit, reversal,
@@ -10,28 +14,37 @@ daily loss limit and flat-at-close are all decided on bar closes; orders go at t
 Live-only safety (never changes decisions on a normal day, see test_parity_*):
   * Disaster stop: after each entry a server-side STP (TIF GTC) is placed at the price at which the position
     would lose the remaining daily-loss budget (3 % of start equity + today's MNQ P&L so far), tick-rounded and
-    clamped to the correct side of the market. It is ALWAYS cancelled (with confirmation) before any exit and
+    clamped to the correct side of the market. ~2 s after placing it, it must be working: if IB rejected it
+    (Cancelled/ApiCancelled/Inactive) or no stop is working -> CRITICAL alert, flatten now, stop for the day.
+    It is ALWAYS cancelled (with confirmation) before any exit and
     re-placed for any residual position if an exit fails, so a dead bot never leaves an unprotected position.
   * Orders: market orders are waited FILL_TIMEOUT s; if not filled they are cancelled and the cancel is waited for
     (PendingCancel is not "done"). No new order is ever sent while a non-stop MNQ order is working, and
     |position + order| <= INTRADAY_MAX_CONTRACTS. Exits are retried EXIT_ATTEMPTS times, re-reading the position.
+    An order that ends Cancelled/Inactive with 0 filled before we cancel it = IB rejection (e.g. CFD short not
+    allowed): reason logged, one alert, and openings in that direction are blocked for the rest of the day.
+  * Flatten-only job: connects with the RUNNER's client id (IB lets only the placing client cancel an order),
+    retrying every 15 s while the runner is still connected, until close-1 min; then client id
+    IB_CLIENT_ID_INTRADAY_FLAT + reqGlobalCancel (also cancels the daily bot's stops) + flatten, CRITICAL alert.
+    Never a closing order while a stop of the instrument is still working (it would open a reverse position).
   * Disconnects (errors 1100/1102, disconnectedEvent, ConnectionError): reconnect with backoff, then flatten and
     stop for the day (status error). SIGTERM/SIGINT and any exception: flatten if the session is not finished.
   * Start: cancel every working MNQ order (reqAllOpenOrders, any client), flatten MNQ in any contract.
   * Daily loss limit uses MNQ P&L only (own fills ledger, and IB reqPnLSingle when lower); sizing uses equity.
 
 Instrument (INTRADAY_INSTRUMENT, default QQQ_CFD; "MNQ" below means "the traded instrument"):
-  * QQQ_CFD (default; the only viable one at ~$5k): signals from Stock('QQQ','SMART','USD') 5-min TRADES bars
+  * QQQ_CFD (default; the only one tradable at ~$5k, but NOT viable there, see above): signals from Stock('QQQ','SMART','USD') 5-min TRADES bars
     (CFD history is unreliable), orders to the qualified CFD('QQQ','SMART','USD'); positions/orders/fills
-    filtered by the CFD conId. Shares = floor(equity_usd * leverage / price), leverage default 1, hard cap 5
+    filtered by the CFD conId. Shares = floor(equity_usd * leverage / price), leverage default 2, hard cap 5
     (INTRADAY_LEVERAGE > 5 is refused, rc 4); skip the day if < 1 share; |position| <= INTRADAY_MAX_SHARES (1000).
     Expected commission max($1, $0.005 x shares) is logged next to IB's real one. Never held overnight.
   * MNQ (accounts >= ~$60k): contracts = floor(equity_usd * leverage / (price * 2)), capped by
     INTRADAY_MAX_CONTRACTS; nearest expiry with >= ROLL_DAYS (8) calendar days left.
   leverage = min(INTRADAY_LEVERAGE, strategy lev). Cost alert: 20-day avg all-in cost (slippage vs decision
-  price + real commission) > INTRADAY_MAX_COST_BP (default 1.5 for QQQ_CFD, 0.6 for MNQ).
+  price + real commission, converted to USD if IB reports it in another currency; unknown if no FX rate)
+  > INTRADAY_MAX_COST_BP (default 2.5 for QQQ_CFD, 0.6 for MNQ).
 
-Env: INTRADAY_ENABLED (yes to run), INTRADAY_INSTRUMENT (QQQ_CFD), INTRADAY_LEVERAGE (1), INTRADAY_MAX_SHARES,
+Env: INTRADAY_ENABLED (yes to run), INTRADAY_INSTRUMENT (QQQ_CFD), INTRADAY_LEVERAGE (2 QQQ_CFD / 1 MNQ), INTRADAY_MAX_SHARES,
 INTRADAY_MAX_CONTRACTS (1), INTRADAY_MAX_COST_BP, IB_CLIENT_ID_INTRADAY (2), IB_CLIENT_ID_INTRADAY_FLAT (3),
 BOT_DB, BOT_KILL_FILE, BOT_PAUSE_FILE.
 Live (non-DU) accounts need TRADING_MODE=live + INTRADAY_ALLOW_LIVE=yes + a live port (4001/4003/7496);
@@ -80,6 +93,10 @@ TICKER = "MNQ"
 DAILY_LOSS_LIMIT = Params().daily_loss_limit   # 3 %, same as the backtest
 LIVE_PORTS = {4001, 4003, 7496}
 DONE = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+REJECTED = {"Cancelled", "ApiCancelled", "Inactive"}     # done with 0 filled before any cancel request = rejection
+STOP_CONFIRM = 2.0          # s, wait after placing the disaster stop before checking it was accepted
+FLAT_RETRY = 15             # s, flatten-only: retry the runner's client id while the runner is still connected
+FLAT_DEADLINE = pd.Timedelta(minutes=1)   # ... until close - 1 min (15:59 / 12:59), then the global-cancel fallback
 CFD_COMM_PER_SHARE, CFD_COMM_MIN = 0.005, 1.0   # IBKR UK US share/ETF CFDs, all fees included
 
 
@@ -101,12 +118,15 @@ class Instrument:
     max_units_env: str          # env var with the |position| cap
     max_units_default: int
     expected_commission: Callable[[int], float | None] = lambda q: None
+    default_leverage: float = 1.0   # INTRADAY_LEVERAGE when unset/empty
 
 
 MNQ_FUT = Instrument("MNQ", "MNQ", MULT, TICK, "contrato", None, COST_ALERT_BP, "INTRADAY_MAX_CONTRACTS", 1)
-# 1.5 bp default: at $5k the $1 minimum alone is ~1 bp/side at 2x (~2 bp at 1x), so 0.6 bp would always alert
-QQQ_CFD = Instrument("QQQ_CFD", "QQQ_CFD", 1.0, 0.01, "acciones", 5.0, 1.5, "INTRADAY_MAX_SHARES", 1000,
-                     cfd_commission)
+# QQQ_CFD defaults: leverage 2 (at 1x the $1 minimum commission kills the edge: OOS Sharpe 0.11 at $5k, see
+# results/report_small_account.md); cost alert 2.5 bp/side = $1 minimum on $5-10k notional (1-2 bp) + ~0.5 bp
+# slippage, so it only fires when execution is worse than modelled (0.6 or 1.5 would fire every day at $5k).
+QQQ_CFD = Instrument("QQQ_CFD", "QQQ_CFD", 1.0, 0.01, "acciones", 5.0, 2.5, "INTRADAY_MAX_SHARES", 1000,
+                     cfd_commission, 2.0)
 INSTRUMENTS = {i.name: i for i in (MNQ_FUT, QQQ_CFD)}
 DEFAULT_INSTRUMENT = "QQQ_CFD"
 
@@ -227,6 +247,8 @@ class Trader:
         self.day, self.sod, self.last_close = None, None, None
         self.cash = 0.0                 # MNQ ledger: -sum(qty * px * self.i.mult) - commissions (today's fills)
         self.stop_h = None
+        self.blocked = set()            # order directions (+1/-1) rejected by IB today: no new openings that way
+        self._flattening = False
         self.hb = {"status": "ok", "trades": 0, "pnl": 0.0, "contracts": 0, "message": ""}
 
     # --- small helpers
@@ -326,17 +348,33 @@ class Trader:
         return ok
 
     def place_stop(self, pos, ref_price=None):
-        """Disaster stop for `pos` contracts at the remaining daily-loss budget (GTC)."""
+        """Disaster stop for `pos` contracts at the remaining daily-loss budget (GTC). Checked ~2 s later: if IB
+        rejected it (Cancelled/Inactive) or no stop is working -> alert, flatten now, stop for the day. -> ok."""
         if not pos:
-            return
+            return True
         side, price = int(np.sign(pos)), ref_price or self.last_close
         mark = self.last_close or price
         # budget left = 3 % of start equity + today's P&L, measured as if marked at the entry price
         budget = (self.sod or 0.0) * DAILY_LOSS_LIMIT + self.cash + pos * self.i.mult * price
         lvl = disaster_stop(side, price, abs(pos), budget, mark, self.i.mult, self.i.tick)
-        self.stop_h = self.b.stop(pos, lvl)
+        self.stop_h = h = self.b.stop(pos, lvl)
         self.st.log_order(self.i.ticker, "SELL" if pos > 0 else "BUY", abs(pos), "STP", lvl, "sent")
         log.info("disaster stop %s %s @ %.2f (budget %.0f)", "SELL" if pos > 0 else "BUY", abs(pos), lvl, budget)
+        self.b.sleep(STOP_CONFIRM)                     # IB rejects asynchronously (Cancelled/Inactive)
+        status = self.b.status(h)
+        if status == "Filled":
+            return True                                # gapped through: on_bar books it and halts
+        if status not in REJECTED and any(s for _, s in self.b.open_orders()):
+            return True
+        why = self.b.reject_reason(h) if hasattr(self.b, "reject_reason") else ""
+        self.stop_h = None
+        self.st.log_order(self.i.ticker, "SELL" if pos > 0 else "BUY", abs(pos), "STP", lvl, f"rejected:{status} {why}")
+        self.halted = True
+        self.error(f"disaster stop {abs(pos)} @ {lvl:.2f} NOT working (status {status}: {why or 'no reason'}); "
+                   f"position {pos} {self.i.ticker} unprotected: flattening now", "CRITICAL")
+        if not self._flattening:
+            self.flatten("stop_rejected", price)
+        return False
 
     def market(self, qty, expected, reason, key=None) -> int:
         """One market order: no other non-stop order working, size cap, wait, cancel on timeout. -> filled qty."""
@@ -346,12 +384,27 @@ class Trader:
             self.error(f"{reason}: a non-stop {self.i.ticker} order is still working; not sending a new one")
             return 0
         pos = int(self.b.positions().get(key if key is not None else self.b.key, 0))
+        sgn = 1 if qty > 0 else -1
+        if sgn in self.blocked and abs(pos + qty) > abs(pos):
+            self.st.log_decision(self.day, self.i.ticker, "blocked",
+                                 f"{reason}: {'BUY' if qty > 0 else 'SELL'} {abs(qty)} skipped (rejected earlier today)")
+            return 0
         if abs(pos + qty) > self.max_c and abs(pos + qty) > abs(pos):
             self.error(f"{reason}: {pos}+{qty} would exceed INTRADAY_MAX_CONTRACTS={self.max_c}; refused")
             return 0
         side = "BUY" if qty > 0 else "SELL"
         h = self.b.market(qty, key)
-        if not self._wait(h, FILL_TIMEOUT) or self.b.status(h) != "Filled":
+        done = self._wait(h, FILL_TIMEOUT)
+        if done and self.b.status(h) in REJECTED and not self.b.filled(h):
+            why = self.b.reject_reason(h) if hasattr(self.b, "reject_reason") else ""
+            self.st.log_order(self.i.ticker, side, abs(qty), "MKT", expected, f"rejected:{self.b.status(h)} {why}")
+            log.error("%s: %s %s rejected (%s): %s", reason, side, abs(qty), self.b.status(h), why)
+            if sgn not in self.blocked:
+                self.blocked.add(sgn)
+                self.error(f"{reason}: {side} {abs(qty)} {self.i.ticker} REJECTED by IB ({self.b.status(h)}: "
+                           f"{why or 'no reason'}); {side} openings blocked for the rest of the day")
+            return 0
+        if not done or self.b.status(h) != "Filled":
             self.st.log_order(self.i.ticker, side, abs(qty), "MKT", expected, f"timeout:{self.b.status(h)}")
             if not self._cancel(h):
                 self.error(f"{reason}: {side} {abs(qty)} not filled in {FILL_TIMEOUT}s and cancel NOT confirmed "
@@ -363,6 +416,13 @@ class Trader:
 
     def flatten(self, reason, price=None) -> bool:
         """Flat in the traded contract, retried; the disaster stop stays/returns until flat is confirmed."""
+        self._flattening = True
+        try:
+            return self._flatten(reason, price)
+        finally:
+            self._flattening = False
+
+    def _flatten(self, reason, price=None) -> bool:
         price = price or self.last_close
         pos = self.position()
         for k in range(EXIT_ATTEMPTS):
@@ -710,6 +770,15 @@ class IBRunner:
     def cancel(self, h):
         self.ib.cancelOrder(h.order)
 
+    def global_cancel(self):
+        """reqGlobalCancel: cancels EVERY working order of the account, any client (incl. the daily bot's stops)."""
+        self.ib.reqGlobalCancel()
+
+    def reject_reason(self, h):
+        """IB's message for a rejected/cancelled order (ib_async appends error text to trade.log)."""
+        msgs = [f"{e.errorCode} {e.message}".strip() for e in getattr(h, "log", []) if getattr(e, "message", "")]
+        return msgs[-1] if msgs else ""
+
     def status(self, h):
         return h.orderStatus.status
 
@@ -730,7 +799,15 @@ class IBRunner:
         cs = [f.commissionReport for f in h.fills]
         if any(not c.execId or c.commission in (UNSET_DOUBLE,) or not np.isfinite(c.commission) for c in cs):
             return None
-        return float(sum(c.commission for c in cs))
+        total = 0.0
+        for c in cs:
+            ccy = (getattr(c, "currency", "") or "USD").upper()
+            rate = 1.0 if ccy == "USD" else self.base.fx(ccy)     # units of ccy per 1 USD
+            if not rate:
+                log.warning("commission in %s and no %sUSD rate: cost unknown", ccy, ccy)
+                return None
+            total += c.commission / rate
+        return float(total)
 
     def pnl(self):
         v = getattr(self._pnl, "dailyPnL", None)
@@ -774,9 +851,22 @@ def _write_hb(st, key, hb, now_fn, rc):
     log.info("%s %s (rc=%s)", key, json.dumps(out), rc)
 
 
-def flatten_only(broker=None, now_fn=None) -> int:
-    """Safety net run by cron at 15:57 and 12:57 ET with its own client id: within [close-5 min, close+4 h] of
-    today's session, cancel every MNQ order and flatten every MNQ position, alerting on anything found."""
+def _connect_flat(inst, cid):
+    """Flatten-only broker on client id `cid`; one connect attempt (a duplicate id is refused immediately)."""
+    os.environ["IB_CONNECT_RETRIES"] = "1"
+    return IBRunner(inst, client_id=cid, front=False)
+
+
+def flatten_only(broker=None, now_fn=None, connect=None, sleep_fn=None) -> int:
+    """Safety net run by cron at 15:57 and 12:57 ET: within [close-5 min, close+4 h] of today's session, cancel
+    every order of the instrument and flatten it, alerting on anything found.
+
+    IB only lets the placing client id cancel an order, so it connects with the RUNNER's id
+    (IB_CLIENT_ID_INTRADAY, 2). Refused (the runner is still connected = duplicate id) -> retry every FLAT_RETRY s
+    until close-1 min (a live runner flattens itself at close-5). Still refused at the deadline -> client id
+    IB_CLIENT_ID_INTRADAY_FLAT (3): reqGlobalCancel() (ALL account orders, incl. the daily bot's stops, which the
+    daily run re-places at 22:30), wait until no order of the instrument works, then flatten; CRITICAL alert.
+    A closing order is never sent while a stop of the instrument is still working."""
     st = State(env("BOT_DB", "bot.db"))
     now_fn = now_fn or (lambda: pd.Timestamp.now(tz=ET))
     hb = {"status": "error", "trades": 0, "pnl": 0.0, "contracts": 0, "message": ""}
@@ -791,7 +881,25 @@ def flatten_only(broker=None, now_fn=None) -> int:
             hb.update(status="nothing", message="not in the flatten window of a session")
             return (rc := 0)
         inst = instrument_from_env()
-        broker = broker or IBRunner(inst, client_id=int(env("IB_CLIENT_ID_INTRADAY_FLAT", "3")), front=False)
+        connect = connect or (lambda cid: _connect_flat(inst, cid))
+        sleep_fn = sleep_fn or time.sleep
+        fallback = False
+        if broker is None:
+            runner_id = int(env("IB_CLIENT_ID_INTRADAY", "2"))
+            deadline = times[1] - FLAT_DEADLINE
+            while broker is None:
+                try:
+                    broker = connect(runner_id)
+                except Exception as e:                  # duplicate client id / gateway down
+                    if now_fn() >= deadline:
+                        log.error("client id %s still refused at %s: %r", runner_id, deadline, e)
+                        break
+                    log.warning("client id %s refused (runner still connected?): %r; retry in %ss",
+                                runner_id, e, FLAT_RETRY)
+                    sleep_fn(FLAT_RETRY)
+            if broker is None:
+                fallback = True
+                broker = connect(int(env("IB_CLIENT_ID_INTRADAY_FLAT", "3")))
         t = Trader(broker, st, max_contracts=10**6, inst=inst)
         t.day = now.date()
         t.hb = hb
@@ -800,12 +908,25 @@ def flatten_only(broker=None, now_fn=None) -> int:
             hb.update(status="error", message=f"refused account(s) {broker.accounts()}")
             return (rc := 4)
         found = bool(broker.open_orders()) or any(broker.positions().values())
+        if fallback:
+            msg = (f"runner client id still connected at the deadline; reqGlobalCancel() sent (ALSO cancels the "
+                   f"daily bot's resting stops until its 22:30 run) and flattening {inst.ticker}")
+            t.error(msg, "CRITICAL")
+            broker.global_cancel()
+            waited = 0.0
+            while broker.open_orders() and waited < CANCEL_TIMEOUT:
+                broker.sleep(POLL)
+                waited += POLL
+            if any(s for _, s in broker.open_orders()):
+                t.error(f"{inst.ticker} stop still working after global cancel: no closing order sent "
+                        "(would open a reverse position)", "CRITICAL")
+                return (rc := 1)
         ok = t.flatten_all("flatten_only")
         hb["trades"] = t.trades
         if found and hb["status"] == "ok":
             hb["message"] = f"found {inst.ticker} orders/positions after the runner; cleaned"
             notify(f"INTRADAY flatten-only: found {inst.ticker} orders/positions after close-5; cancelled/flattened")
-        return (rc := 0 if ok else 1)
+        return (rc := 0 if ok and not fallback else 1)
     except Exception as e:
         hb.update(status="error", message=repr(e))
         notify(f"INTRADAY flatten-only ERROR: {e!r}")
@@ -840,7 +961,7 @@ def main(argv=None, broker=None, now_fn=None, sleep_fn=None) -> int:
             return (rc := 0)
         try:
             inst = instrument_from_env()
-            lev = float(env("INTRADAY_LEVERAGE", "1"))
+            lev = float(env("INTRADAY_LEVERAGE", "") or inst.default_leverage)
             max_cost = float(env("INTRADAY_MAX_COST_BP", "") or inst.cost_alert_bp)
         except ValueError as e:
             hb.update(message=str(e))
