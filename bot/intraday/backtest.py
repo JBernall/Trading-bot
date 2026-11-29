@@ -8,6 +8,11 @@ Timing rules (no look-ahead):
 * Last bar of the session: position closed at its close (minus slippage). No overnight exposure.
 * Daily loss limit: if marked-to-market equity <= (1 - daily_loss_limit) * start-of-day equity at a bar close,
   flatten at the next open and stop trading that day.
+* Session open/close come from the XNYS calendar (`session_open`/`session_close` columns). If the bar starting at
+  the official open is missing, strategies with needs_open=True skip the day (counted in eq.attrs["skipped"]).
+* eq.attrs["active"] = sessions on which the strategy was warmed up (strategy.ready) and not skipped.
+* Sizing unit: shares (ETF, fractional) or integer contracts (futures, Params.multiplier/integer).
+* R is measured from the actual fill: stop distance |fill - stop|; target = fill +/- target_r * that distance.
 """
 from dataclasses import dataclass
 import numpy as np
@@ -16,11 +21,20 @@ import pandas as pd
 
 @dataclass
 class Costs:
-    commission_per_share: float = 0.0035   # IBKR-style; futures: use per-contract via share-equivalent
-    slip_bps: float = 1.0                  # per side, ~1 tick on MES/MNQ, conservative vs. SPY's $0.01
+    commission_per_share: float = 0.0035   # per share (ETF) or per contract (futures) per side
+    slip_bps: float = 1.0                  # proportional slippage per side
+    slip_abs: float = 0.0                  # absolute slippage per side in price units ($/share or 1 tick)
 
     def slip(self, px):
-        return px * self.slip_bps / 1e4
+        return px * self.slip_bps / 1e4 + self.slip_abs
+
+
+def cost_scenarios(futures: dict | None = None) -> dict:
+    """'conservador' = $0.0035/sh + 1 bp/side; 'papel' = $0.0035/sh + $0.001/sh (ETF) or
+    $0.62/contract + 1 tick (futures; conservador = $0.62/contract + 1 bp)."""
+    if futures:
+        return {"conservador": Costs(0.62, 1.0), "papel": Costs(0.62, 0.0, futures["tick"])}
+    return {"conservador": Costs(0.0035, 1.0), "papel": Costs(0.0035, 0.0, 0.001)}
 
 
 @dataclass
@@ -28,6 +42,8 @@ class Params:
     leverage_cap: float = 4.0
     daily_loss_limit: float = 0.03
     initial_equity: float = 100_000.0
+    multiplier: float = 1.0                # futures point value ($5 MES, $2 MNQ)
+    integer: bool = False                  # integer contracts (futures)
 
 
 def split_days(bars: pd.DataFrame) -> list[pd.DataFrame]:
@@ -38,10 +54,19 @@ def run_backtest(bars: pd.DataFrame, strategy, params: Params = Params(), costs:
     """Returns (daily_equity Series indexed by session date, trades DataFrame)."""
     days = split_days(bars)
     eq = params.initial_equity
-    curve, trades = {}, []
+    M = params.multiplier
+    curve, trades, active, skipped = {}, [], [], []
     for k, day in enumerate(days):
         history = days[:k]                      # strictly past sessions
-        strategy.start_day(history, day.index[0], day["session_close"].iloc[0])
+        sess = day["session"].iloc[0]
+        d_open = day["session_open"].iloc[0] if "session_open" in day else day.index[0]
+        if getattr(strategy, "needs_open", True) and day.index[0] != d_open:
+            skipped.append(sess)
+            curve[sess] = eq
+            continue
+        strategy.start_day(history, d_open, day["session_close"].iloc[0])
+        if getattr(strategy, "ready", True):
+            active.append(sess)
         O, H, L, C = (day[c].to_numpy(float) for c in ("open", "high", "low", "close"))
         n = len(day)
         sod = eq
@@ -51,14 +76,14 @@ def run_backtest(bars: pd.DataFrame, strategy, params: Params = Params(), costs:
         def close(px, t, reason):
             nonlocal eq, pos
             comm = pos["qty"] * costs.commission_per_share
-            pnl = pos["side"] * pos["qty"] * (px - pos["entry"]) - comm
+            gross = pos["side"] * pos["qty"] * M * (px - pos["entry"])
+            pnl = gross - comm
             eq += pnl
-            gross = pos["side"] * pos["qty"] * (px - pos["entry"])
             trades.append(dict(session=day["session"].iloc[0], entry_date=pos["t_in"], exit_date=t,
                                side=pos["side"], qty=pos["qty"], entry=pos["entry"], exit=px,
-                               pnl=pnl - pos["comm"], gross=gross,
-                               costs=comm + pos["comm"] + pos["slipcost"] + pos["qty"] * costs.slip(px),
-                               notional=pos["qty"] * pos["entry"], reason=reason))
+                               pnl=pnl - pos["comm"], gross=gross, risk=pos["risk"],
+                               costs=comm + pos["comm"] + pos["slipcost"] + pos["qty"] * M * costs.slip(px),
+                               notional=pos["qty"] * M * pos["entry"], reason=reason))
             # entry commission was deducted from eq at entry; trade pnl is net of both sides
             pos = None
 
@@ -72,24 +97,28 @@ def run_backtest(bars: pd.DataFrame, strategy, params: Params = Params(), costs:
                 if pending["side"] != 0 and pos is None and not halted:
                     s = pending["side"]
                     px = O[i] + s * costs.slip(O[i])
-                    cap_qty = params.leverage_cap * eq / px
+                    cap_qty = params.leverage_cap * eq / (px * M)
                     stop = pending.get("stop")
                     if stop is None and pending.get("stop_dist"):
                         stop = px - s * pending["stop_dist"]
                     if stop is not None and s * (px - stop) <= 0:
                         qty = 0.0                 # gapped through the intended stop: skip
                     elif "risk" in pending:
-                        qty = pending["risk"] * eq / abs(px - stop)
+                        qty = pending["risk"] * eq / (abs(px - stop) * M)
                     else:
-                        qty = pending["lev"] * eq / px
+                        qty = pending["lev"] * eq / (px * M)
                     qty = float(min(qty, cap_qty))
+                    if params.integer:
+                        qty = float(np.floor(qty))
                     if qty > 0:
                         comm = qty * costs.commission_per_share
                         eq -= comm
-                        td = pending.get("target_dist")
+                        dist = abs(px - stop) if stop is not None else None
+                        tr_ = pending.get("target_r")
                         pos = dict(side=s, qty=qty, entry=px, t_in=t, comm=comm,
-                                   slipcost=qty * costs.slip(O[i]), stop=stop,
-                                   target=px + s * td if td else None)
+                                   slipcost=qty * M * costs.slip(O[i]), stop=stop,
+                                   risk=qty * M * dist if dist else np.nan,
+                                   target=px + s * tr_ * dist if (tr_ and dist) else None)
                 pending = None
             # 2. stop / target inside this bar (stop first = pessimistic)
             if pos is not None:
@@ -106,7 +135,7 @@ def run_backtest(bars: pd.DataFrame, strategy, params: Params = Params(), costs:
                     close(C[i] - pos["side"] * costs.slip(C[i]), t, "eod")
                 break
             # 4. daily loss limit on marked-to-market equity
-            mtm = eq + (pos["side"] * pos["qty"] * (C[i] - pos["entry"]) if pos else 0.0)
+            mtm = eq + (pos["side"] * pos["qty"] * M * (C[i] - pos["entry"]) if pos else 0.0)
             if not halted and mtm <= sod * (1 - params.daily_loss_limit):
                 halted = True
                 pending = dict(side=0, reason="loss_limit") if pos else None
@@ -121,9 +150,11 @@ def run_backtest(bars: pd.DataFrame, strategy, params: Params = Params(), costs:
                     pos["stop"] = act["update_stop"]
                 if "side" in act:
                     pending = act
-        curve[day["session"].iloc[0]] = eq
+        curve[sess] = eq
     eqs = pd.Series(curve, dtype=float)
     eqs.index = pd.to_datetime(eqs.index)
+    eqs.attrs["active"] = pd.to_datetime(pd.Index(active))
+    eqs.attrs["skipped"] = len(skipped)
     return eqs, pd.DataFrame(trades)
 
 
@@ -153,40 +184,50 @@ def noise_sigma(history: list[pd.DataFrame], lookback: int = 14) -> pd.Series | 
         return None
     rows = []
     for d in history[-lookback:]:
-        m = minute_of_day(d.index, d.index[0])
+        m = minute_of_day(d.index, d["session_open"].iloc[0] if "session_open" in d else d.index[0])
         rows.append(pd.Series((d["close"].to_numpy() / d["open"].iloc[0] - 1), index=m).abs())
     return pd.concat(rows, axis=1).mean(axis=1, skipna=True)
 
 
 # ----------------------------------------------------------------------------------- strategies
 class ORB:
-    """Zarattini & Aziz (2023) 5-min opening-range breakout. Direction of first bar; enter at open of 2nd bar;
-    stop = stop_frac * 14d ATR (stop_mode='atr10') or first-bar low/high ('bar_extreme'); exit stop/target/EOD;
+    """Zarattini & Aziz (2023) opening-range breakout. Opening range = bars from the official open ending
+    <= open + or_minutes (default 5, independent of bar size). Direction = sign(range close - range open);
+    entry at the open of the first bar after the range. Stop: range low/high ('bar_extreme', paper default,
+    with target_r=10) or stop_frac * 14d ATR ('atr10'). R measured from the actual fill. Exit stop/target/EOD;
     size = risk_frac of equity per trade, capped by leverage."""
-    name = "A. ORB (5-min)"
+    needs_open = True
 
-    def __init__(self, risk_frac=0.01, stop_mode="atr10", stop_frac=0.10, atr_n=14, target_r=None):
+    def __init__(self, risk_frac=0.01, stop_mode="atr10", stop_frac=0.10, atr_n=14, target_r=None,
+                 or_minutes=5, interval_min=5):
         self.risk_frac, self.stop_mode, self.stop_frac, self.atr_n, self.target_r = \
             risk_frac, stop_mode, stop_frac, atr_n, target_r
+        self.or_minutes, self.interval_min = or_minutes, interval_min
+        tag = "ATR10% stop" if stop_mode == "atr10" else "range stop"
+        self.name = f"A. ORB ({or_minutes}-min, {tag}" + (f", {target_r}R)" if target_r else ")")
 
     def start_day(self, history, day_open, session_close):
         self.atr = atr(history, self.atr_n)
+        self.day_open = day_open
+        self.ready = self.atr is not None
 
     def on_bar(self, bars, state):
-        if len(bars) != 1 or self.atr is None:
+        if not self.ready or self.interval_min > self.or_minutes:
             return None
-        b = bars.iloc[0]
-        side = int(np.sign(b["close"] - b["open"]))
+        t_end = bars.index[-1] + pd.Timedelta(minutes=self.interval_min)
+        if t_end != self.day_open + pd.Timedelta(minutes=self.or_minutes):
+            return None
+        rng = bars[bars.index >= self.day_open]
+        side = int(np.sign(rng["close"].iloc[-1] - rng["open"].iloc[0]))
         if side == 0:
             return None                           # doji: no trade
         if self.stop_mode == "atr10":
             act = dict(side=side, risk=self.risk_frac, stop_dist=self.stop_frac * self.atr)
-        else:                                     # stop at first-bar extreme; distance approximated from close
-            stop = b["low"] if side > 0 else b["high"]
-            act = dict(side=side, risk=self.risk_frac, stop=stop,
-                       stop_dist=max(abs(b["close"] - stop), 1e-6))
+        else:
+            act = dict(side=side, risk=self.risk_frac,
+                       stop=rng["low"].min() if side > 0 else rng["high"].max())
         if self.target_r:
-            act["target_dist"] = self.target_r * act["stop_dist"]
+            act["target_r"] = self.target_r
         return act
 
 
@@ -196,6 +237,7 @@ class NoiseArea:
     Long above upper / short below lower; trailing exit: long if close < max(upper, VWAP), short symmetric.
     Leverage = min(lev_cap, target_vol / 14d daily vol)."""
     name = "B. Noise-area momentum"
+    needs_open = True
 
     def __init__(self, lookback=14, check_min=30, target_vol=0.02, interval_min=5, first_check_min=30):
         self.lookback, self.check_min, self.target_vol = lookback, check_min, target_vol
@@ -211,6 +253,7 @@ class NoiseArea:
         else:
             self.lev = None
         self.day_open = day_open
+        self.ready = self.sigma is not None and self.lev is not None
 
     def bands(self, bars):
         m = minute_of_day(bars.index[-1:], self.day_open)[0]
@@ -231,10 +274,11 @@ class NoiseArea:
         tp = (bars["high"] + bars["low"] + bars["close"]) / 3
         vwap = float((tp * bars["volume"]).sum() / bars["volume"].sum()) if bars["volume"].sum() > 0 else c
         s = state["side"]
+        # trail exit; reversal allowed at the same check if the opposite band is already breached
         if s > 0 and c < max(up, vwap):
-            return dict(side=0, reason="trail")
+            return dict(side=-1, lev=self.lev, reason="trail") if c < lo else dict(side=0, reason="trail")
         if s < 0 and c > min(lo, vwap):
-            return dict(side=0, reason="trail")
+            return dict(side=1, lev=self.lev, reason="trail") if c > up else dict(side=0, reason="trail")
         if s == 0 and c > up:
             return dict(side=1, lev=self.lev)
         if s == 0 and c < lo:
@@ -247,6 +291,7 @@ class GaoMomentum:
     Signal on the first bar whose END >= open+30min; position from close-30min to close at `lev` x equity.
     With 1h bars the signal window is the 09:30-10:30 bar (adaptation)."""
     name = "C. Gao market intraday momentum"
+    needs_open = True
 
     def __init__(self, interval_min=5, lev=1.0):
         self.interval_min, self.lev = interval_min, lev
@@ -255,6 +300,7 @@ class GaoMomentum:
         self.prev_close = history[-1]["close"].iloc[-1] if history else None
         self.day_open, self.close_t = day_open, session_close
         self.sig = None
+        self.ready = self.prev_close is not None
 
     def on_bar(self, bars, state):
         if self.prev_close is None:
