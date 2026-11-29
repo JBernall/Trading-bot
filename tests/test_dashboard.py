@@ -67,3 +67,64 @@ def test_pause_kill_and_resume(env):
     at.checkbox(key="ok_resume").check().run()
     at.button(key="resume").click().run()
     assert not (env / "KILL").exists() and not (env / "PAUSE").exists()
+
+
+# ---------------- Intradía (MNQ) ----------------
+def _db(env, hb=None, costs=None, orders=False):
+    con = sqlite3.connect(env / "bot.db")
+    con.executescript(SCHEMA + "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);")
+    if hb is not None:
+        con.execute("INSERT INTO meta VALUES('last_run_intraday', ?)", (json.dumps(
+            {"ts": "2026-11-27T21:00:00+00:00", "date": "2026-11-27", "trades": 0, "pnl": 0.0, "contracts": 0,
+             "message": "", **hb}),))
+    if costs is not None:
+        con.execute("INSERT INTO meta VALUES('intraday_costs', ?)", (json.dumps(costs),))
+    if orders:
+        for side, px, exp in (("BUY", 21000.5, 21000.0), ("SELL", 21010.0, 21010.25)):
+            con.execute("INSERT INTO orders(ts,ticker,side,qty,kind,price,status) VALUES('2026-11-27T15:00',"
+                        "'MNQ',?,1,'MKT',?,'filled')", (side, px))
+            con.execute("INSERT INTO decisions(date,ticker,action,detail) VALUES('2026-11-27','MNQ','entry',?)",
+                        (f"{side} 1 expected={exp:.2f} fill={px:.2f} comm=0.62 cost=0.40bp",))
+    con.commit()
+    con.close()
+
+
+def texts(at):
+    return " ".join(e.value for kind in (at.success, at.info, at.warning, at.error) for e in kind)
+
+
+def test_intraday_empty(env):
+    at = run()
+    assert any(h.value == "Intradía (MNQ)" for h in at.header)
+    assert "Sin ejecuciones intradía" in texts(at)
+    assert "ambas" in " ".join(c.value for c in at.sidebar.caption)
+
+
+@pytest.mark.parametrize("hb,want", [
+    ({"status": "ok", "trades": 2}, "🟢 Operó"),
+    ({"status": "ok"}, "🟡 Sin señal"),
+    ({"status": "nothing", "message": "not a NYSE session"}, "🟡 Sin señal"),
+    ({"status": "disabled"}, "⚪ Desactivado"),
+    ({"status": "error", "message": "connect failed"}, "⚠️ Error"),
+    ({"status": "nothing", "message": "capital insuficiente (equity 500)"}, "💤 Capital insuficiente"),
+])
+def test_intraday_badges(env, hb, want):
+    _db(env, hb)
+    assert want in texts(run())
+
+
+def test_intraday_populated(env):
+    _db(env, {"status": "ok", "trades": 2, "pnl": 19.0, "contracts": 1},
+        [{"date": "2026-11-27", "bp": 0.4, "n": 2}], orders=True)
+    at = run()
+    m = {x.label: x.value for x in at.metric}
+    assert m["P&L intradía (última sesión)"] == "+19 $" and m["Contratos"] == "1"
+    assert any("Coste medio" in e.value for e in at.success)
+    v = at.dataframe[-1].value
+    df = getattr(v, "data", v)
+    assert {"esperado", "ejecutado", "coste_bp"} <= set(df.columns) and len(df) == 2
+
+
+def test_intraday_cost_over_limit(env):
+    _db(env, {"status": "ok"}, [{"date": "2026-11-27", "bp": 0.9, "n": 4}])
+    assert any("Coste medio" in e.value for e in run().error)

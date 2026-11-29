@@ -2,3 +2,5 @@
 # Does nothing unless INTRADAY_ENABLED=yes; skips non-NYSE sessions; handles half-days (flat 12:55 ET).
 CRON_TZ=America/New_York
 25 9 * * 1-5 cd /data && python -m bot.intraday.live
+# 16:20 ET dead-man check for the intraday run (no-op unless INTRADAY_ENABLED=yes).
+20 16 * * 1-5 cd /data && python -m bot.live.watchdog --intraday
