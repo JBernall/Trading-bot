@@ -240,7 +240,7 @@ CAGR máximo alcanzable: **5,9 % con L = 1,5**. Bootstrap con L = 1,5 (2.000 añ
 | 8 | 3,2 % | 36,3 % | 0,27 | −68,2 % | −61,9 % | 16,8 % | Sí | 2011-09-27 |
 | 10 | 0,4 % | 45,4 % | 0,24 | −78,0 % | −71,1 % | 19,1 % | Sí | 2011-03-15 |
 
-CAGR máximo alcanzable: **6,7 % con L = 3**. Bootstrap con L = 3: P(año ≥ 50 %) = **0,8 %**, P(tocar el kill switch del −25 %) = 1,2 %, año mediano 6,2 %. Exposición bruta media OOS supuesta: 0,342. Con ninguna L se llega a un CAGR del 50 %.
+CAGR máximo alcanzable: **6,7 % con L = 3**. Bootstrap con L = 3: P(año ≥ 50 %) = **0,8 %**, P(tocar el kill switch del −25 %) = 1,2 %, año mediano 6,2 %. Exposición bruta media OOS: 0,342, obtenida reconstruyendo las 16 ventanas de test con los parámetros elegidos (reproduce el capital final de `equity.csv` exactamente); `report.md` muestra 0,0 porque es anterior al seguimiento de exposición. Con ninguna L se llega a un CAGR del 50 %.
 
 ![Apalancamiento](img/d_leverage.png)
 
