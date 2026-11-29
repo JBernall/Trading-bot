@@ -4,6 +4,8 @@ Guía para los propietarios del bot. No hace falta ser programador: sigue los pa
 
 > **Aviso:** el backtest actual (`results/report.md`, `PLAN.md` §10) **no pasa** los criterios de validación. Esta guía sirve para montar el bot en **cuenta paper (dinero simulado)**. No pases a dinero real sin cumplir el paso 10.
 
+> **Con 5.000 $: recomendación.** Dinero real solo en una cartera pasiva (60/40 o índice global). El intradía con CFD de QQQ, solo en paper para medir la ejecución. Las estrategias activas no son viables a este tamaño por los costes fijos (mínimo de 1 $ por orden ≈ 9 % del capital al año; AWS ≈ 8–10 % al año). Detalle en [paper §11](paper.md#11-cuenta-de-5000-) y [costes §7](costes.md#7-cuenta-de-5000-).
+
 ---
 
 ## 0. Qué vas a montar
@@ -34,6 +36,12 @@ En Client Portal → *Settings* → *Trading Permissions*, solicita:
 - **Stocks / ETFs – United Kingdom** (LSE).
 - **Stocks / ETFs – Germany** (Xetra).
 - (Opcional) **United States**: como cliente minorista UK casi seguro **no podrás comprar ETFs domiciliados en EE. UU.** (normativa PRIIPs/KID). Por eso el bot usa por defecto `IB_UNIVERSE=ucits` (equivalentes europeos).
+- **CFDs** (para el intradía con CFD de QQQ, cuenta de 5.000 $): en *Trading Permissions* añade **CFDs**, tanto en la cuenta real como en la paper. Aviso de IBKR: el 58,9 % de las cuentas minoristas pierden dinero con CFDs). Necesitas también los datos de mercado de EE. UU. para QQQ (`docs/intraday.md` §8). En la cuenta paper, activa el intradía en el `.env` con:
+  ```
+  INTRADAY_ENABLED=yes
+  INTRADAY_INSTRUMENT=QQQ_CFD
+  ```
+  (`QQQ_CFD` ya es el valor por defecto en `docker-compose.yml`; `INTRADAY_LEVERAGE` por defecto es 1). Solo paper: no actives `INTRADAY_ALLOW_LIVE`.
 
 ### 1.5 Suscripciones de datos de mercado
 Client Portal → *Settings* → *Market Data Subscriptions*. Suscribe, como usuario **no profesional**:

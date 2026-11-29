@@ -39,6 +39,8 @@ Ninguna versión pasa los criterios de la Fase 2 (Sharpe OOS ≥ 0,8 y batir a l
 
 Recomendación ampliada (§10.6): núcleo pasivo/60-40 con un 20–30 % de tendencia en futuros como protección en crisis (si hay ≥ ~100.000 USD); zona de ruido en MNQ a 1× solo como experimento en paper 6–12 meses con criterios de abandono; ningún apalancamiento sin esa evidencia. **El 50 % anual no lo respalda ninguna configuración validada:** exigiría un Sharpe ≈ 1,0–1,2 sostenido, y lo que sobrevive (Sharpe realista 0,6–0,8) da, como estimación gruesa, ~15–25 %/año con caídas del 25–40 %.
 
+**Cuenta de 5.000 $ (§11, `results/report_small_account.md`).** Con el capital inicial real (5.000 $, `INITIAL_CAPITAL`) los costes fijos por orden dominan. La zona de ruido en CFD de QQQ (comisión verificada 0,005 $/acción, mínimo 1 $/orden) pasa en walk-forward OOS 2019–2026 de Sharpe 1,12 sin mínimos a **0,11 a 1×** y **0,61 a 2×**, con un arrastre de costes de ~9 % del capital al año; ninguna variante activa es viable a 5.000 $ según el criterio del informe (Sharpe ≥ 0,5 y arrastre < ⅓ del bruto). Capital mínimo estimado: ~10.000 $ (intradía 2×) y ~15.000 $ (Lite B1). Recomendación: dinero real solo en pasivo (60/40 o índice global); intradía QQQ CFD en paper para reunir evidencia de ejecución; reconsiderar lo activo con ≥ ~10–15.000 $ y un paper que cuadre con el backtest.
+
 ---
 
 ## 2. Tesis de inversión
@@ -615,3 +617,56 @@ Es decir, en el mejor caso razonable un **~15–25 %/año** como orden de magnit
 2. **Zona de ruido en MNQ a 1×, paper trading 6–12 meses, como experimento**, con criterios de abandono fijados de antemano (`docs/intraday.md` §7): coste all-in > 0,6 pb/lado (media de 20 sesiones), órdenes ejecutadas más de 1 min después del chequeo, o cualquier apalancamiento > 1×. El paper prueba la ejecución, no la ventaja: un año no tiene poder estadístico para confirmarla.
 3. **Sin apalancamiento** (ni intradía > 1× ni mezcla apalancada) antes de tener esa evidencia de paper.
 4. **El objetivo del 50 % anual no lo respalda ninguna configuración validada.** La única cifra cercana (mezcla 80/20 a 4× con costes papel) depende de pesos elegidos a posteriori y de un único mercado cuyo resultado no se generaliza.
+
+---
+
+## 11. Cuenta de 5.000 $
+
+Fuente: `results/report_small_account.md` (método en `bot/small_account.py`): las estrategias se ejecutan con los motores sin cambios y sus operaciones se reproducen sobre una cuenta que capitaliza, con acciones enteras y comisión mínima por orden.
+
+### 11.1 Fricciones
+
+- **CFD de QQQ en IBKR UK — verificado** (web oficial, 2026-11-29; `docs/research_intraday.md`): 0,005 $/acción, **mínimo 1,00 $ por orden**, tasas incluidas. A 5.000 $ siempre se paga el mínimo (2× ≈ 19–20 acciones). Escenario A1 = 0,005 $/acción mín. 1 $; A2 = 0,01 $/acción mín. 1 $ (dan el mismo resultado porque manda el mínimo). Deslizamiento supuesto: 0,01 $/acción/lado.
+- **ETFs en LSE, plan escalonado — sin verificar:** ~0,05 %, mínimo ~1 £ por orden (B1 = máx(1,3 $; 0,05 %)); plan fijo ~3 £ (B2 = 3,8 $ fijos). Spread de 5 pb por lado mantenido.
+- Avisos de IBKR: el 58,9 % de las cuentas minoristas pierden dinero con CFDs; tope FCA 5:1 en CFDs de acciones/ETF (margen exacto sin verificar).
+
+### 11.2 ¿Qué funciona con 5.000 $?
+
+| Opción | Periodo | CAGR | Sharpe ± SE | Caída máx. | Arrastre de costes/año | Viable a 5.000 $ |
+|---|---|---|---|---|---|---|
+| Zona de ruido CFD QQQ 1× (A1) | OOS 2019–26 | +0,6 % | 0,11 ± 0,36 | −13,5 % | 9,1 % | no |
+| Zona de ruido CFD QQQ 2× (A1) | OOS 2019–26 | +6,4 % | 0,61 ± 0,39 | −15,9 % | 8,7 % | no |
+| Zona de ruido CFD QQQ 3× (A1) | OOS 2019–26 | +7,7 % | 0,64 ± 0,39 | −16,7 % | 8,7 % | no |
+| Lite B1 (mín. ~1 £) | 2019–26 | +8,1 % | 0,70 ± 0,40 | −17,7 % | 3,4 % | sí* |
+| Lite B2 (3,8 $ fijos) | 2019–26 | +4,0 % | 0,33 ± 0,37 | −30,7 % | 10,3 % | no |
+| SPY comprado una vez | 2019–26 | +16,0 % | 0,87 ± 0,42 | −33,3 % | ≈ 0 % | sí (referencia) |
+| 60/40 SPY/IEF, rebalanceo anual | 2019–26 | +10,0 % | 0,93 ± 0,43 | −20,1 % | ≈ 0 % | sí (referencia) |
+
+\* En 2016–2026, Lite B1 da CAGR +3,7 %, Sharpe 0,36 y caída −27,5 % (toca el kill switch del −25 %); el barrido de capital lo declara no viable a 5.000 $ (mínimo 15.000 $). La fila 2019–26 es la más favorable.
+
+Referencia sin mínimos (acciones fraccionarias, 0,005 $/acción): la zona de ruido a 1× da +8,7 % y Sharpe 1,12; a 2×, +13,1 % y 1,12. En muestra completa, 2× A1 llega a −27,4 % de caída (un episodio de kill switch) y 3× A1 a −32,3 %.
+
+### 11.3 Por qué: el arrastre de costes
+
+La zona de ruido opera casi cada sesión: entrada y salida, cada una con su mínimo de 1 $. Ese coste es **fijo**, no proporcional al capital, y junto al deslizamiento supone **≈ 9 % del capital al año** a 5.000 $ (9,1 % a 1×; 8,7 % a 2×) frente a un rendimiento bruto de +10,0 % (1×) o +15,6 % (2×). A 1× el coste se come casi todo el bruto. Con acciones fraccionarias sin mínimo el arrastre baja a 1,8 % (1×). El arrastre cae con el capital: a 1×, 4,5 % con 10.000 $ y 3,3 % con 15.000 $.
+
+### 11.4 Capital mínimo
+
+Criterio del informe: Sharpe ≥ 0,5 y arrastre < ⅓ del bruto, barriendo 2.500 / 5.000 / 10.000 / 15.000 / 25.000 / 50.000 $.
+
+| Estrategia | Capital mínimo viable |
+|---|---|
+| Zona de ruido CFD 1× (A1) | 15.000 $ |
+| Zona de ruido CFD 2× (A1) | **10.000 $** (Sharpe 0,95, arrastre 4,9 %) |
+| Zona de ruido CFD 3× (A1) | 10.000 $ |
+| Lite B1 | **15.000 $** (Sharpe 0,52, arrastre 1,8 %) |
+
+Por debajo de 2.500 $ todo pierde dinero (p. ej. 1× A1: −16,8 %/año, arrastre 26,1 %).
+
+### 11.5 Recomendación para 5.000 $
+
+1. **Dinero real: pasivo** (60/40 o un índice global), con muy pocas órdenes al año. En el backtest el 60/40 pagó 17,05 $ de comisiones en total en 2019–2026.
+2. **Intradía QQQ CFD solo en paper** (`INTRADAY_INSTRUMENT=QQQ_CFD`, `INTRADAY_ENABLED=yes`; `docs/intraday.md` §8), para reunir evidencia de ejecución: comisión real frente a la esperada, deslizamiento y coste all-in por lado.
+3. **Reconsiderar estrategias activas** cuando el capital llegue a ~10.000–15.000 $ **y** la evidencia del paper cuadre con el backtest. Las cifras de esta sección no cambian el veredicto de §10.6: el 50 % anual no lo respalda ninguna configuración validada.
+4. Infraestructura: a 5.000 $ el servidor en AWS (~34–43 $/mes) añade 8–10 % del capital al año; ver `docs/costes.md` §7.
+
