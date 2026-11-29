@@ -1,0 +1,75 @@
+#!/bin/bash
+# Rendered by Terraform. $${...} escapes are shell variables; $${} without escape are Terraform.
+set -euxo pipefail
+exec > >(tee -a /var/log/trading-bot-init.log) 2>&1
+
+REGION="${region}"
+APP=/opt/trading-bot
+DATA=/srv/botdata
+
+# --- packages ---
+dnf install -y docker git
+ARCH=$(uname -m)
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-$${ARCH}" \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+systemctl enable --now docker
+
+# --- data volume (/dev/sdf -> nvme symlink on Nitro; wait for attachment) ---
+for i in $(seq 1 60); do [ -e /dev/sdf ] && break; sleep 5; done
+DEV=$(readlink -f /dev/sdf)
+if ! blkid "$DEV" >/dev/null 2>&1; then mkfs.xfs "$DEV"; fi
+mkdir -p "$DATA"
+UUID=$(blkid -s UUID -o value "$DEV")
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $DATA xfs defaults,nofail 0 2" >> /etc/fstab
+mount -a
+
+# --- code ---
+if [ ! -d "$APP/.git" ]; then
+  git clone --branch "${repo_ref}" "${repo_url}" "$APP"
+fi
+
+# --- .env (non-secret config + secrets from SSM Parameter Store) ---
+umask 077
+ENV_TMP=$(mktemp)
+cat > "$ENV_TMP" <<'EOF'
+BOT_MODE=${bot_mode}
+BOT_STRATEGY=${bot_strategy}
+TRADING_MODE=${trading_mode}
+IB_UNIVERSE=${ib_universe}
+DOMAIN=${domain}
+TZ=Europe/London
+BOTDATA_DIR=/srv/botdata
+EOF
+%{ for name in secret_names ~}
+echo "${name}=$(aws ssm get-parameter --region "$REGION" --with-decryption --name /trading-bot/${name} --query Parameter.Value --output text)" >> "$ENV_TMP"
+%{ endfor ~}
+install -m 600 -o root -g root "$ENV_TMP" "$APP/.env"
+rm -f "$ENV_TMP"
+
+# --- systemd unit: compose up on boot ---
+PROFILE=""
+%{ if domain != "" ~}
+PROFILE="--profile public"
+%{ endif ~}
+cat > /etc/systemd/system/trading-bot.service <<EOF
+[Unit]
+Description=Trading bot (docker compose)
+Requires=docker.service
+After=docker.service network-online.target srv-botdata.mount
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=$APP
+ExecStart=/usr/bin/docker compose $PROFILE up -d --build
+ExecStop=/usr/bin/docker compose $PROFILE down
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now trading-bot.service
