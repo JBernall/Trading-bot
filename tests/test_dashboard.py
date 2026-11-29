@@ -71,6 +71,6 @@ def test_positions_use_last_prices(tmp_path, monkeypatch):
     con.commit(); con.close()
     monkeypatch.setenv("BOT_DB", str(db)); monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
     monkeypatch.setenv("BOT_RESULTS", str(tmp_path))
-    at = AppTest.from_file("bot/dashboard.py", default_timeout=30).run()
+    at = run()
     pos = [d.value for d in at.dataframe if "ticker" in d.value.columns][0]
     assert pos["P&L %"].iloc[0] == 10.0
