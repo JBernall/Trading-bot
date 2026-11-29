@@ -118,7 +118,7 @@ def test_runner_passive_end_to_end(env, monkeypatch):
 
 
 def test_ucits_instrument_shares_no_double_rounding(env):
-    """$5k, CSPX ~800, IBTM ~150 (USD): sized once in instrument shares, ~60/40 within one share."""
+    """$5k, VUAA ~800, VDTY ~150 (USD): sized once in instrument shares, ~60/40 within one share."""
     broker = PaperBroker(cash=5000, prices={"SPY": 800.0, "IEF": 150.0})
     assert ex(env, broker) == 0
     q = {c[1]: c[2] for c in broker.calls if c[0] == "buy_limit"}
@@ -208,12 +208,12 @@ def ucits(env, monkeypatch):
 
 
 def test_ucits_ib_end_to_end_two_phase(ucits, monkeypatch):
-    """Fake IB, UCITS: initial buy in CSPX/IBTM shares; unfilled buys cancelled and re-planned; DB adopts holdings;
+    """Fake IB, UCITS: initial buy in VUAA/VDTY shares; unfilled buys cancelled and re-planned; DB adopts holdings;
     drift -> sells only, buys next run; last_rebalance only after fills are confirmed."""
-    ib = FakeIB(5000.0, {"CSPX": 800.0, "IBTM": 150.0})
+    ib = FakeIB(5000.0, {"VUAA": 800.0, "VDTY": 150.0})
     day(monkeypatch, "2026-03-02", {"SPY": 700.0, "IEF": 95.0})
     assert ex(ucits, ibroker(ib)) == 0
-    assert sorted(ib.placed) == [("CSPX", "BUY", "LMT", 3, 804.0), ("IBTM", "BUY", "LMT", 13, 150.75)]
+    assert sorted(ib.placed) == [("VDTY", "BUY", "LMT", 13, 150.75), ("VUAA", "BUY", "LMT", 3, 804.0)]
     # nothing filled: next run cancels stale buys and re-sends the same plan
     day(monkeypatch, "2026-03-03", {"SPY": 700.0, "IEF": 95.0})
     assert ex(ucits, ibroker(ib)) == 0
@@ -225,17 +225,17 @@ def test_ucits_ib_end_to_end_two_phase(ucits, monkeypatch):
     assert st.get_meta("last_rebalance") == "2026-03-04" and len(ib.placed) == 4
     assert {p.ticker: p.qty for p in st.load_positions()} == {"SPY": 3, "IEF": 13}
     ps = json.loads(st.get_meta("passive_state"))
-    assert ps["holdings"]["CSPX"] == {"proxy": "SPY", "shares": 3, "value_usd": 2400.0}
-    # CSPX rallies -> drift: only the sell goes out this run
-    ib.inst["CSPX"] = 2000.0
+    assert ps["holdings"]["VUAA"] == {"proxy": "SPY", "shares": 3, "value_usd": 2400.0}
+    # VUAA rallies -> drift: only the sell goes out this run
+    ib.inst["VUAA"] = 2000.0
     day(monkeypatch, "2026-06-01", {"SPY": 700.0, "IEF": 95.0})
     assert ex(ucits, ibroker(ib)) == 0
-    assert [x[:2] for x in ib.placed[4:]] == [("CSPX", "SELL")]
+    assert [x[:2] for x in ib.placed[4:]] == [("VUAA", "SELL")]
     assert State(ucits).get_meta("passive_pending") == "buys"
     ib.session()
     day(monkeypatch, "2026-06-02", {"SPY": 700.0, "IEF": 95.0})
     assert ex(ucits, ibroker(ib)) == 0
-    assert [x[:2] for x in ib.placed[5:]] == [("IBTM", "BUY")]
+    assert [x[:2] for x in ib.placed[5:]] == [("VDTY", "BUY")]
     assert State(ucits).get_meta("last_rebalance") == "2026-03-04"   # not until the buy is confirmed
     ib.session()
     day(monkeypatch, "2026-06-03", {"SPY": 700.0, "IEF": 95.0})
@@ -281,7 +281,7 @@ def test_leftover_stops_on_passive_tickers_cancelled(env):
 
 
 def test_usd_cash_short_gbp_alert(ucits, monkeypatch, capsys):
-    ib = FakeIB(0.0, {"CSPX": 800.0, "IBTM": 150.0}, gbp=4000.0)
+    ib = FakeIB(0.0, {"VUAA": 800.0, "VDTY": 150.0}, gbp=4000.0)
     day(monkeypatch, "2026-03-02")
     assert ex(ucits, ibroker(ib)) == 0
     assert ib.placed == [] and "convierte GBP" in capsys.readouterr().out
@@ -307,3 +307,15 @@ def test_passive_no_drawdown_kill_but_kill_file(env, tmp_path):
     State(env).set_meta("last_processed", "")
     assert runner.main(["--execute", "--db", env], broker=broker) == 2
     assert ("sell_market", "SPY", 30) in broker.calls
+
+
+def test_5k_with_real_vuaa_vdty_prices_is_close_to_60_40():
+    """yfinance 2026-11-28: VUAA ~$141.06, VDTY ~$20.82 (USD). Whole shares keep a $5k 60/40 within 3 pp."""
+    from datetime import date
+    from bot.passive import plan_passive
+    px = {"SPY": 141.06, "IEF": 20.82}   # instrument prices keyed by proxy, as the runner passes them
+    orders = plan_passive(px, {}, 5000.0, 5000.0, {"SPY": 0.6, "IEF": 0.4}, None, date(2026, 12, 1))
+    qty = {o.ticker: o.qty for o in orders if o.side == "BUY"}
+    value = {t: qty[t] * px[t] for t in qty}
+    assert abs(value["SPY"] / 5000 - 0.6) < 0.03 and abs(value["IEF"] / 5000 - 0.4) < 0.03
+    assert sum(value.values()) <= 5000 * 0.99 + 1e-9   # cash buffer for commissions respected

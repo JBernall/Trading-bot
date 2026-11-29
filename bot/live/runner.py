@@ -22,7 +22,7 @@ in execute mode; heartbeat status=error), 2 kill, 3 reconcile mismatch,
 Pause: the file $BOT_PAUSE_FILE (default ./PAUSE) -> no new entries; exits, stops and TP still managed.
 Passive (BOT_STRATEGY=passive): no indicators/stops/TP; bot.passive.plan_passive rebalances to PASSIVE_WEIGHTS
 (initial buy, then drift > band or first run of each calendar year), sized in the traded instrument's own shares
-and USD price (broker.instrument_quote; UCITS CSPX/IBTM...). Broker holdings are the source of truth (adopted into
+and USD price (broker.instrument_quote; UCITS VUAA/VDTY...). Broker holdings are the source of truth (adopted into
 the DB with a warning; no exit 3). Each run cancels open orders on passive tickers and re-plans; tickers outside
 the weights -> status error unless PASSIVE_LIQUIDATE_OTHERS=yes (then they are sold first). Two-phase: sells this
 run, buys next run (meta.passive_pending); buys only up to cash in the instrument currency (no auto FX).
@@ -327,7 +327,7 @@ def _passive_stop(args, st, msg, status="error") -> int:
 
 
 def _passive(args, broker, st, last_date, equity, cash) -> int:
-    """Passive rebalance in INSTRUMENT shares (UCITS: CSPX/IBTM...; keys stay the proxy tickers).
+    """Passive rebalance in INSTRUMENT shares (UCITS: VUAA/VDTY...; keys stay the proxy tickers).
     Broker = source of truth for holdings. Open orders on passive tickers are cancelled and re-planned each run.
     Two-phase: a run with sells sends only the sells; buys go on a later run (meta.passive_pending).
     last_rebalance is set only when a forced re-plan finds nothing left to do (i.e. buys filled)."""

@@ -14,9 +14,11 @@ CONNECT_DELAY = 15   # seconds between connect attempts (IB_CONNECT_RETRIES atte
 US_MAP: dict[str, dict | None] = {"BTC-USD": None, "ETH-USD": None}
 # UNVERIFIED: confirm each with IB contract search in paper (symbol, exchange AND currency; LSE may quote GBX).
 _LSE = {"GLD": "SGLN", "SLV": "SSLN", "PPLT": "SPLT", "CPER": "COPA", "USO": "CRUD", "BNO": "BRNT",
-        "SPY": "CSPX", "QQQ": "CNDX", "IWM": "R2US", "EWJ": "IJPN", "EEM": "EIMI", "XLE": "IUES",
+        # SPY->VUAA (~$141) and IEF->VDTY (~$21, USD Treasury broad) instead of CSPX (~$786) / IBTM (GBP line):
+        # cheap USD lines keep a 5k 60/40 within ~1-3 pp of target with whole shares (yfinance prices 2026-11-28).
+        "SPY": "VUAA", "QQQ": "CNDX", "IWM": "R2US", "EWJ": "IJPN", "EEM": "EIMI", "XLE": "IUES",
         "XLK": "IUIT", "XLF": "IUFS", "XLV": "IUHC", "XLI": "XSIN", "XLU": "IUUS", "GDX": "GDX",
-        "IEF": "IBTM", "TLT": "IDTL"}
+        "IEF": "VDTY", "TLT": "IDTL"}
 UCITS_MAP: dict[str, dict | None] = {
     **{k: {"symbol": v, "exchange": "LSEETF", "currency": "USD"} for k, v in _LSE.items()},
     "EZU": {"symbol": "SXRT", "exchange": "IBIS2", "currency": "EUR"},

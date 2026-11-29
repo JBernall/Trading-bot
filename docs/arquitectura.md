@@ -249,4 +249,4 @@ flowchart LR
 | `docker-compose.yml`, `deploy/` | Contenedores, cron, Caddy, `refresh-secrets.sh` |
 | `infra/` | Terraform de AWS |
 
-Nota sobre UCITS: en Europa los ETF de EE. UU. no se pueden comprar como minorista, así que con `IB_UNIVERSE=ucits` cada activo se traduce a su equivalente europeo (p. ej. SPY → CSPX, GLD → SGLN). UNG, DBA, FXE, FXY y las criptos no están en `UCITS_MAP` y se omiten. El mapeo está marcado como pendiente de verificar en paper.
+Nota sobre UCITS: en Europa los ETF de EE. UU. no se pueden comprar como minorista, así que con `IB_UNIVERSE=ucits` cada activo se traduce a su equivalente europeo (p. ej. SPY → VUAA, GLD → SGLN). UNG, DBA, FXE, FXY y las criptos no están en `UCITS_MAP` y se omiten. El mapeo está marcado como pendiente de verificar en paper.

@@ -27,7 +27,7 @@ Live trading must map backtest proxies to UCITS/ETC equivalents:
 | BNO | BRNT | LSEETF |
 | UNG | NGAS (poor: roll decay) | LSEETF |
 | DBA | AIGA (partial match) | LSEETF |
-| SPY | CSPX | LSEETF |
+| SPY | VUAA (antes CSPX; ~141 $ vs ~786 $ por acción) | LSEETF |
 | QQQ | CNDX | LSEETF |
 | IWM | R2US | LSEETF |
 | EZU | SXRT | IBIS2 |
@@ -41,7 +41,7 @@ Live trading must map backtest proxies to UCITS/ETC equivalents:
 | XLI | XSIN | LSEETF |
 | XLU | IUUS | LSEETF |
 | GDX | GDX (VanEck UCITS) | LSEETF |
-| IEF | IBTM | LSEETF |
+| IEF | VDTY (Vanguard USD Treasury, ~21 $; IBTM cotiza en GBP) | LSEETF |
 | TLT | IDTL | LSEETF |
 
 ## CME micro futures (margins UNVERIFIED, change often)

@@ -143,9 +143,9 @@ def test_passive_view(env, monkeypatch):
     con.execute("INSERT INTO equity VALUES('2026-11-27', 5000, 0)")
     con.execute("INSERT INTO meta VALUES('passive_state', ?)", (json.dumps(
         {"date": "2026-11-27", "equity_usd": 5000, "cash_usd": 2600, "pending_buys": True, "drift": 0.4,
-         "holdings": {"CSPX": {"proxy": "SPY", "shares": 3, "value_usd": 2400.0},
-                      "IBTM": {"proxy": "IEF", "shares": 0, "value_usd": 0.0}},
-         "targets": {"CSPX": 0.6, "IBTM": 0.4}, "weights": {"CSPX": 0.48, "IBTM": 0.0}}),))
+         "holdings": {"VUAA": {"proxy": "SPY", "shares": 3, "value_usd": 2400.0},
+                      "VDTY": {"proxy": "IEF", "shares": 0, "value_usd": 0.0}},
+         "targets": {"VUAA": 0.6, "VDTY": 0.4}, "weights": {"VUAA": 0.48, "VDTY": 0.0}}),))
     con.commit()
     con.close()
     at = run()
@@ -155,4 +155,4 @@ def test_passive_view(env, monkeypatch):
     df = at.dataframe[0].value
     df = getattr(df, "data", df)
     assert {"objetivo %", "actual %", "desvío %"} <= set(df.columns)
-    assert list(df.instrumento) == ["CSPX", "IBTM"] and list(df["actual %"]) == [48.0, 0.0]
+    assert list(df.instrumento) == ["VUAA", "VDTY"] and list(df["actual %"]) == [48.0, 0.0]

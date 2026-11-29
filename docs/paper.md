@@ -68,7 +68,7 @@ Recomendación ampliada (§10.6): núcleo pasivo/60-40 con un 20–30 % de tende
 
 **Datos:** barras diarias ajustadas de yfinance desde `START_DATE = 2007-01-01`. Las curvas de capital empiezan el 2007-01-03. Capital inicial simulado de 10.000 USD, sin conversión de divisa.
 
-**Ejecución real (IBKR UK):** un cliente minorista europeo no puede comprar los ETFs de EE. UU., así que cada proxy se traduce a un UCITS/ETC (`docs/research.md`). Por ejemplo: GLD→SGLN, USO→CRUD, BNO→BRNT, SPY→CSPX, QQQ→CNDX, EZU→SXRT (Xetra), EWG→EXS1 (Xetra), TLT→IDTL, IEF→IBTM. El mapa está marcado **sin verificar** y hay que comprobarlo en la cuenta paper.
+**Ejecución real (IBKR UK):** un cliente minorista europeo no puede comprar los ETFs de EE. UU., así que cada proxy se traduce a un UCITS/ETC (`docs/research.md`). Por ejemplo: GLD→SGLN, USO→CRUD, BNO→BRNT, SPY→VUAA, QQQ→CNDX, EZU→SXRT (Xetra), EWG→EXS1 (Xetra), TLT→IDTL, IEF→VDTY. El mapa está marcado **sin verificar** y hay que comprobarlo en la cuenta paper.
 
 **Limitaciones:**
 1. **Supervivencia y selección:** el universo se eligió hoy entre ETFs que siguen existiendo y son líquidos. Es un sesgo optimista.

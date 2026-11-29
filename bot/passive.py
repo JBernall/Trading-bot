@@ -1,6 +1,6 @@
 """Passive buy-and-hold with band/annual rebalancing (BOT_STRATEGY=passive). Pure functions.
 
-Weights are US proxies (SPY, IEF, ...); with IB_UNIVERSE=ucits the broker maps them to UCITS (CSPX, IBTM, ...).
+Weights are US proxies (SPY, IEF, ...); with IB_UNIVERSE=ucits the broker maps them to UCITS (VUAA, VDTY, ...).
 """
 import math
 import os
