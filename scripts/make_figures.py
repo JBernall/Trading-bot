@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 C = {"lite": "#1f6f8b", "mark3": "#e07a22", "buy_hold": "#7a7a7a", "tsmom": "#5b8c3a"}
-NAMES = {"lite": "Lite (OOS)", "mark3": "Mark 3 (OOS)", "buy_hold": "Comprar y mantener", "tsmom": "Momentum 12 m"}
+NAMES = {"lite": "Lite (OOS, universo IB)", "mark3": "Mark 3 (OOS, universo completo)", "buy_hold": "Comprar y mantener (universo IB)", "tsmom": "Momentum 12 m (universo IB)"}
 
 plt.rcParams.update({"figure.dpi": 130, "axes.spines.top": False, "axes.spines.right": False,
                      "axes.grid": True, "grid.alpha": 0.3, "font.size": 10})
@@ -88,6 +88,14 @@ def main():
         s = pd.read_csv(os.path.join(a.results, f))
         ax1.plot(s.L, s.cagr * 100, "o-", color=C[k], label=f"{lab}: CAGR")
         ax1.plot(s.L, s.max_dd * 100, "s--", color=C[k], alpha=0.6, label=f"{lab}: caída máx.")
+        md = os.path.join(a.results, f.replace(".csv", ".md"))
+        import re
+        m = re.search(r"max achievable CAGR ([\d.-]+)% at L=([\d.]+)", open(md).read())
+        if m:  # optimum from the scenarios report (may fall between grid points, e.g. L=1.5)
+            c, L = float(m.group(1)), float(m.group(2))
+            ax1.plot([L], [c], "*", ms=14, color=C[k], mec="black", zorder=5)
+            ax1.annotate(f"máx. {c:.1f} % (×{L:g})".replace(".", ","), (L, c), xytext=(6, 8),
+                         textcoords="offset points", fontsize=8, color=C[k])
     ax1.axhline(50, color="crimson", ls="--", lw=1)
     ax1.axhline(-25, color="black", ls=":", lw=1)
     ax1.text(1, 52, "objetivo 50 %", color="crimson", fontsize=8)
@@ -107,7 +115,7 @@ def main():
         ax.hist(r.clip(-30, 30), bins=80, alpha=0.55, color=C[k], label=lab)
         print(f"{lab}: n={len(r)} median={r.median():.2f}% mean={r.mean():.2f}% "
               f"p5={r.quantile(.05):.2f}% p95={r.quantile(.95):.2f}% win={(t.pnl > 0).mean():.3f}")
-    ax.set_title("Distribución de la rentabilidad por operación (precio salida / entrada − 1, recortada a ±30 %)")
+    ax.set_title("Rentabilidad por operación, muestra completa\n(salida / entrada − 1, recortada a ±30 %)")
     ax.set_xlabel("% por operación (antes de costes)"); ax.set_ylabel("Nº de operaciones")
     ax.legend(frameon=False)
     fig.tight_layout(); fig.savefig(os.path.join(a.out, "e_trade_returns.png")); plt.close(fig)
