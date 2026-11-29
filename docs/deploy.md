@@ -23,9 +23,13 @@ alert_email = "you@example.com"   # optional; confirm the email AWS sends
 # allowed_cidrs = ["203.0.113.4/32"]  # REQUIRED with domain; 0.0.0.0/0 only with allow_world = true
 EOF
 terraform init
-terraform plan      # read it: ~18 resources, nothing deleted
+terraform plan      # read it: about 14 resources (15 with domain), nothing deleted
 terraform apply
 ```
+
+With `domain`: create a DNS **A record** for it pointing to `terraform output public_ip`. Port 80 is open to the world (ACME certificate issuance + HTTP→HTTPS redirect); 443 (the dashboard) is restricted to `allowed_cidrs`.
+
+**Changing `terraform.tfvars` later** can replace the instance and rewrite `/etc/trading-bot/app.env` from these values, undoing manual edits there: re-apply them afterwards.
 
 Defaults: `t4g.medium` (arm64, 4 GB; IB Gateway needs >= 2 GB on its own), `BOT_MODE=dry-run`, `BOT_STRATEGY=lite`, `TRADING_MODE=paper`. Instance and data volume are pinned to `availability_zone` (default subnet of that AZ), so the volume can always be re-attached. To switch to x86, set `arch = "x86_64"` (uses `t3.medium`) — this replaces the instance; the data volume survives because it is a separate resource in the same AZ with `prevent_destroy = true`.
 
@@ -40,12 +44,13 @@ Terraform does not create the SSM parameters (their values would land in the sta
 # likewise TWS_PASSWORD (required), TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (optional), DASH_PASS_HASH (required with domain)
 ```
 
-Then apply them (every service start re-reads SSM via `/opt/trading-bot/bin/refresh-secrets.sh`):
+On first boot, wait for provisioning to finish (`sudo tail -f /var/log/trading-bot-init.log` until it reports done). Then apply them (every service start re-reads SSM via `/opt/trading-bot/bin/refresh-secrets.sh`):
 
 ```bash
 $(terraform output -raw shell_command)
 sudo systemctl restart trading-bot
-sudo journalctl -u trading-bot -n 50     # look for "refresh-secrets: ok"
+sudo journalctl -u trading-bot | grep refresh-secrets   # look for "refresh-secrets: ok"
+# the first start builds the image: allow several minutes
 ```
 
 Until the required secrets are set, the service **refuses to start** (log line `refresh-secrets: REFUSING to start: SSM parameter(s) still CHANGE_ME or unreadable: ...`) instead of letting IB Gateway loop on bad credentials. It also refuses when the data volume is not mounted (`/srv/botdata/.mounted` marker missing). Values may not contain `'` or newlines; they are written single-quoted to `.env`, so bcrypt hashes with `$` are kept intact.
@@ -59,7 +64,8 @@ Non-secret settings (`BOT_MODE`, `TRADING_MODE`, `IB_PORT`, `BOT_ALLOW_LIVE`, `H
 ## 4. Open the dashboard
 
 ```bash
-$(terraform output -raw dashboard_port_forward_command)
+terraform output -raw dashboard_port_forward_command   # prints the command below
+aws ssm start-session --target <instance-id> --document-name AWS-StartPortForwardingSession --parameters portNumber=8501,localPortNumber=8501 --region eu-west-2
 ```
 
 Then browse http://localhost:8501. Nothing is exposed to the internet unless you set `domain`.
@@ -68,10 +74,9 @@ Then browse http://localhost:8501. Nothing is exposed to the internet unless you
 
 ```bash
 $(terraform output -raw shell_command)
-sudo -i
-cd /opt/trading-bot
-docker compose ps
-docker compose logs -f --tail=200 bot
+cd /opt/trading-bot                # readable without sudo; docker compose needs sudo
+sudo docker compose ps
+sudo docker compose logs -f --tail=200 bot
 sudo cat /var/log/trading-bot-init.log   # provisioning log (root-only, no secrets)
 sudo journalctl -u trading-bot -n 100    # service start / refresh-secrets messages
 ```
@@ -87,9 +92,9 @@ sudo systemctl restart trading-bot    # re-reads SSM, rebuilds, recreates the co
 
 ## 7. Pause, stop, and the dead-man alert
 
-- **Pause** (no new entries; exits, stops and take-profits keep being managed): dashboard "⏸️ Pausar (sin nuevas entradas)" or `docker compose exec bot touch /data/PAUSE`.
-- **Close everything and stop** (at the next 22:30 run: cancel all orders, sell all positions at market, then stay stopped): dashboard "🛑 Cerrar todo y parar" or `docker compose exec bot touch /data/KILL`. A daily-loss / drawdown breach writes the same file.
-- **Resume**: dashboard "▶️ Reanudar" (removes both files) or `docker compose exec bot rm -f /data/PAUSE /data/KILL`.
+- **Pause** (no new entries; exits, stops and take-profits keep being managed): dashboard "⏸️ Pausar (sin nuevas entradas)" or `sudo docker compose exec bot touch /data/PAUSE`.
+- **Close everything and stop** (at the next 22:30 run: cancel all orders, sell all positions at market, then stay stopped): dashboard "🛑 Cerrar todo y parar" or `sudo docker compose exec bot touch /data/KILL`. A daily-loss / drawdown breach writes the same file.
+- **Resume**: dashboard "▶️ Reanudar" (removes both files) or `sudo docker compose exec bot rm -f /data/PAUSE /data/KILL`.
 - **Watchdog**: at 23:30 London on weekdays `python -m bot.live.watchdog` sends a Telegram alert if the last run is not from the latest completed NYSE session or did not finish `ok`/`nothing`. NYSE holidays come from `exchange_calendars` (XNYS).
 - Optional external dead-man: set `HEALTHCHECK_URL` (e.g. healthchecks.io ping URL) in `/etc/trading-bot/app.env`; the runner GETs it after every healthy run, so the service alerts you if the box itself is down.
 
