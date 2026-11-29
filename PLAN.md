@@ -206,3 +206,13 @@ Listo para usar: cartera diaria (núcleo pasivo + 20–30 % tendencia en futuros
 - Capital mínimo para que lo activo tenga sentido: intradía ~10.000 $ (2×), Lite ~15.000 $.
 - AWS (~35 $/mes) ≈ 8 %/año de 5.000 $: para paper, mejor Docker en local o apagar la instancia cuando no se use.
 - **Recomendación con 5.000 $:** dinero real en pasivo (60/40 o índice global); intradía `QQQ_CFD` solo en paper para medir ejecución; reconsiderar lo activo al superar ~10–15.000 $ con evidencia de paper.
+
+### 10.5 Estrategia dirigida por IA (2026-11-29)
+
+Decisión del usuario: enfoque 100 % IA, sin 60/40. `BOT_STRATEGY=ai` pasa a ser el modo por defecto (sigue arrancando en dry-run).
+
+- **Hecho:** `bot/ai.py` (una llamada diaria a Claude con salida estructurada → `DayPlan`), carcasa de riesgo determinista, integración en el runner, panel, secreto en SSM, tests. Criterios de evaluación fijados en `docs/preregistro_ia.md`.
+- **Fase A (ahora):** dry-run local unos días para revisar decisiones y coste de API por ejecución.
+- **Fase B:** paper IBKR (`BOT_MODE=execute`, `TRADING_MODE=paper`), ≥ 6 meses y ≥ 100 operaciones cerradas.
+- **Fase C (solo si B cumple el preregistro):** dinero real escalonado 500 → 1.500 → 5.000 USD.
+- **No hecho:** cortos (el motor en vivo es solo largos), debate multi-agente alcista/bajista, IA en el intradía. Cada uno sería un experimento nuevo con su preregistro.

@@ -27,8 +27,8 @@ ssm() {
 }
 
 required="TWS_USERID TWS_PASSWORD"
-optional="TELEGRAM_TOKEN TELEGRAM_CHAT_ID DASH_PASS_HASH"
-[ "${PUBLIC:-no}" = yes ] && { required="$required DASH_PASS_HASH"; optional="TELEGRAM_TOKEN TELEGRAM_CHAT_ID"; }
+optional="TELEGRAM_TOKEN TELEGRAM_CHAT_ID ANTHROPIC_API_KEY DASH_PASS_HASH"
+[ "${PUBLIC:-no}" = yes ] && { required="$required DASH_PASS_HASH"; optional="TELEGRAM_TOKEN TELEGRAM_CHAT_ID ANTHROPIC_API_KEY"; }
 
 ENV_TMP=$(mktemp)
 trap 'rm -f "$ENV_TMP"' EXIT

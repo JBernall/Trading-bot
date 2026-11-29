@@ -5,3 +5,4 @@ ib_async==2.1.0
 streamlit==1.67.0
 exchange_calendars==4.13.3
 pytest==9.2.0
+anthropic==2.14.0

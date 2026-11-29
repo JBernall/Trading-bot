@@ -21,7 +21,10 @@ x-app: &app
     BOT_PAUSE_FILE: /data/PAUSE
     BOT_CACHE_DIR: /data/cache
     BOT_RESULTS: /data/results
-    BOT_STRATEGY: ${BOT_STRATEGY:-passive}
+    BOT_STRATEGY: ${BOT_STRATEGY:-ai}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    AI_MODEL: ${AI_MODEL:-claude-opus-5-5}
+    AI_MAX_LEVERAGE: ${AI_MAX_LEVERAGE:-2}
     PASSIVE_WEIGHTS: ${PASSIVE_WEIGHTS:-SPY:0.6,IEF:0.4}
     BOT_MODE: ${BOT_MODE:-dry-run}
     TRADING_MODE: ${TRADING_MODE:-paper}

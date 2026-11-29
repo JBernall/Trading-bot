@@ -6,7 +6,7 @@ Modes:
   --execute             : IBBroker. Refused on a non-paper port (paper: 4002/4004/7497) or non-DU account
                           unless --i-understand-live / BOT_ALLOW_LIVE=yes.
 
-Env (CLI flags win): BOT_STRATEGY (passive|mark3|lite; default passive), PASSIVE_WEIGHTS (default SPY:0.6,IEF:0.4), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
+Env (CLI flags win): BOT_STRATEGY (ai|passive|mark3|lite; default ai), PASSIVE_WEIGHTS (default SPY:0.6,IEF:0.4), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
 BOT_PAUSE_FILE, BOT_CACHE_DIR, IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart),
 TRADING_MODE (paper|live; live + a paper IB_PORT is refused), BOT_ALLOW_LIVE=yes (same as --i-understand-live),
 HEALTHCHECK_URL (GET after a healthy run; failures ignored).
@@ -51,7 +51,7 @@ from bot.live import guard
 from bot.live.alerts import notify
 from bot.live.broker import PAPER_PORTS, IBBroker, PaperBroker, contract_params, ib_port
 from bot.live.state import State
-from bot import data, indicators, passive, signals
+from bot import ai, data, indicators, passive, signals
 
 log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
@@ -232,7 +232,14 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     save()
     if live:
         st.log_equity(last_date, equity, cash)
-    plan = signals.plan_day(frames, last_date, positions, equity, cash, p)
+    if args.strategy == "ai":   # model proposes; bot.ai.to_plan + guard below enforce size/leverage/stops
+        plan, audit = ai.plan_day(frames, last_date, positions, equity, cash)
+        st.set_meta("ai_last", json.dumps({"date": str(last_date.date()), **audit}))
+        st.log_event("ERROR" if "error" in audit else "INFO", "AI: " + json.dumps(audit)[:4000])
+        if "error" in audit:
+            notify("WARN ai: no decisions today (" + audit["error"][:200] + "); existing stops stay")
+    else:
+        plan = signals.plan_day(frames, last_date, positions, equity, cash, p)
     plan, violations = guard.check_orders(plan, equity)
     for v in violations:
         st.log_decision(last_date, v.split(":")[0], "guard_veto", v)
@@ -315,7 +322,8 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
                f"entries {len(plan.entries)} exits {len(plan.exits)} updates {len(plan.updates)} vetoed {len(violations)}")
     st.log_event("INFO", summary)
     notify(summary + ("" if live else " (dry-run)"))
-    args.hb.update(status="ok", message=summary)
+    # ai-failed: no model decisions today -> not "ok" (dashboard warns, no healthcheck ping); stops still rest.
+    args.hb.update(status="ai_failed" if plan.mode == "ai-failed" else "ok", message=summary)
     return 0
 
 
@@ -504,7 +512,7 @@ def main(argv=None, broker=None) -> int:
     g.add_argument("--execute", action="store_true")
     ap.add_argument("--i-understand-live", action="store_true")
     ap.add_argument("--db", default=os.environ.get("BOT_DB", "bot.db"))
-    ap.add_argument("--strategy", default=os.environ.get("BOT_STRATEGY", "passive"))
+    ap.add_argument("--strategy", default=os.environ.get("BOT_STRATEGY", "ai"))
     hb = {"status": "error", "orders": 0, "equity": None, "message": ""}
     try:
         args, err = ap.parse_args(argv), None
@@ -521,8 +529,8 @@ def main(argv=None, broker=None) -> int:
     try:
         if err:
             rc = _refuse(args, f"bad arguments: {err}")
-        elif args.strategy not in ("passive", "mark3", "lite"):
-            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be passive|mark3|lite, got {args.strategy!r}")
+        elif args.strategy not in ("ai", "passive", "mark3", "lite"):
+            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be ai|passive|mark3|lite, got {args.strategy!r}")
         elif args.strategy == "passive" and not _weights_ok(args):
             rc = _refuse(args, f"bad PASSIVE_WEIGHTS {os.environ.get('PASSIVE_WEIGHTS')!r}")
         elif not (args.dry_run or args.execute) and mode != "dry-run":

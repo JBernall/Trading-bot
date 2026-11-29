@@ -196,6 +196,17 @@ def live():
 
     if lr.get("strategy") == "passive":
         passive_weights(pos, cap)
+    ai_last = meta_json("ai_last", {})
+    if lr.get("strategy") == "ai" and ai_last:
+        st.subheader("Decisiones de la IA")
+        st.caption(f"{ai_last.get('date', '')} · {ai_last.get('model', '')} · "
+                   f"{ai_last.get('tokens_in', 0)}+{ai_last.get('tokens_out', 0)} tokens")
+        if ai_last.get("error"):
+            st.warning(f"Sin decisiones: {ai_last['error']}")
+        else:
+            st.write(ai_last.get("market_view", ""))
+            if ai_last.get("decisions"):
+                st.dataframe(pd.DataFrame(ai_last["decisions"]), hide_index=True, use_container_width=True)
 
     st.subheader("Posiciones")
     if len(pos):

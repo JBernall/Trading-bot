@@ -14,7 +14,17 @@ Un servidor pequeño en Amazon Web Services (AWS, región Londres `eu-west-2`) q
 
 **Tiempo estimado:** 1–2 horas de trabajo tuyo, más 1–3 días de espera de IBKR (aprobación de cuenta y suscripciones de datos).
 
-### 0.1 Modo pasivo (por defecto)
+### 0.0 Modo IA (por defecto)
+
+`BOT_STRATEGY=ai`: Claude propone operaciones una vez al día y el código fija tamaño, apalancamiento y stops. Pasos extra respecto al resto de la guía:
+
+1. Crea una clave en <https://console.anthropic.com> (API keys) y pon un límite de gasto mensual.
+2. En local: añade `ANTHROPIC_API_KEY=...` a `.env`. En AWS: guárdala como SecureString en `/trading-bot/ANTHROPIC_API_KEY` (igual que los secretos del §6) y reinicia el servicio.
+3. Deja `BOT_MODE=dry-run` unos días y revisa "Decisiones de la IA" en el panel antes de pasar a paper.
+
+Sin clave el bot no opera: registra el fallo, avisa por Telegram y no envía órdenes. Criterios para dar la prueba por buena: [preregistro_ia.md](preregistro_ia.md).
+
+### 0.1 Modo pasivo (opcional)
 
 Con 5.000 $ el análisis recomienda **pasivo** para dinero real, y es el modo por defecto (`BOT_STRATEGY=passive`; `lite` y `mark3` siguen disponibles).
 

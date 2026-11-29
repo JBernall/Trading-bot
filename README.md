@@ -1,4 +1,17 @@
-# Trading bot (Mark 3 / Lite)
+# Trading bot (IA + reglas)
+
+## Modo por defecto: IA (`BOT_STRATEGY=ai`)
+
+Una vez al día, tras el cierre de EE. UU., Claude recibe indicadores, posiciones y titulares de los 28 activos y propone comprar, cerrar o mantener, con convicción, distancia de stop y tesis. **La IA solo elige dirección**: el tamaño, el apalancamiento (≤ 2× por defecto), los stops (1–4 ATR), el máximo de posiciones y el kill switch los impone código fijo ([bot/ai.py](bot/ai.py), [bot/live/guard.py](bot/live/guard.py)). Si la API falla o el modelo se niega, no se envía ninguna orden y los stops existentes siguen en el broker.
+
+- Requiere `ANTHROPIC_API_KEY` en `.env` (en AWS: parámetro SSM `/trading-bot/ANTHROPIC_API_KEY`).
+- Arranca en `BOT_MODE=dry-run`. Cada decisión queda en SQLite (`meta.ai_last`, `events`) y en el panel.
+- **Sin validar.** Un LLM no se puede backtestear de forma honesta (ya vio el pasado), así que la única prueba es paper en tiempo real con criterios fijados de antemano: [docs/preregistro_ia.md](docs/preregistro_ia.md). Ninguna estrategia de este repo ha demostrado un 50 % anual.
+- Solo largos. Ajustes: `AI_MODEL`, `AI_MAX_LEVERAGE`, `AI_RISK_PER_TRADE`, `AI_MAX_POSITIONS`, `AI_MIN_CONVICTION` (ver `.env.example`).
+
+Las estrategias de reglas (`passive`, `lite`, `mark3`) siguen disponibles cambiando `BOT_STRATEGY`.
+
+## Estrategias de reglas (Mark 3 / Lite)
 
 Bot de seguimiento de tendencia sobre velas diarias que opera ETF (UCITS) en Interactive Brokers UK, una vez al día tras el cierre de EE. UU. Estado actual: **paper trading**; el backtest no pasa todavía los criterios para dinero real.
 
@@ -6,7 +19,7 @@ Bot de seguimiento de tendencia sobre velas diarias que opera ETF (UCITS) en Int
 
 Con 5.000 $ los costes fijos mandan: el mínimo de 1 $ por orden del CFD de QQQ supone ≈ 9 % del capital al año y el servidor en AWS otro ≈ 8–10 %, así que ninguna estrategia activa del repo es viable a ese tamaño. Recomendación: dinero real solo en pasivo (60/40 o índice global); el intradía con CFD de QQQ (`INTRADAY_INSTRUMENT=QQQ_CFD`), solo en paper y preferiblemente en local con Docker, para reunir evidencia de ejecución; reconsiderar lo activo con ≥ ~10.000–15.000 $ y un paper que cuadre con el backtest. Detalle: [docs/paper.md §11](docs/paper.md#11-cuenta-de-5000-), [docs/costes.md §7](docs/costes.md#7-cuenta-de-5000-) (los informes de `results/` no se versionan; se regeneran con `python -m bot.small_account`).
 
-Por eso el modo por defecto es **pasivo** (`BOT_STRATEGY=passive`, 60/40 `SPY:0.6,IEF:0.4` con rebalanceo por desvío ±5 % o anual, en dos fases ventas→compras, sin comprar por encima del efectivo en la divisa del ETF; `PASSIVE_WEIGHTS` para cambiarlo; vale ejecutarlo en local una vez por semana): ver [guía §0.1](docs/guia-configuracion.md#01-modo-pasivo-por-defecto).
+El modo **pasivo** (`BOT_STRATEGY=passive`, 60/40 `SPY:0.6,IEF:0.4` con rebalanceo por desvío ±5 % o anual, en dos fases ventas→compras, sin comprar por encima del efectivo en la divisa del ETF; `PASSIVE_WEIGHTS` para cambiarlo; vale ejecutarlo en local una vez por semana): ver [guía §0.1](docs/guia-configuracion.md#01-modo-pasivo-opcional).
 
 ## Documentación
 

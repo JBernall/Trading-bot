@@ -70,12 +70,12 @@ variable "bot_mode" {
 }
 
 variable "bot_strategy" {
-  description = "passive (default, recommended for small accounts) | lite | mark3."
+  description = "ai (default) | passive | lite | mark3."
   type        = string
-  default     = "passive"
+  default     = "ai"
   validation {
-    condition     = contains(["passive", "lite", "mark3"], var.bot_strategy)
-    error_message = "bot_strategy must be passive, lite or mark3."
+    condition     = contains(["ai", "passive", "lite", "mark3"], var.bot_strategy)
+    error_message = "bot_strategy must be ai, passive, lite or mark3."
   }
 }
 
