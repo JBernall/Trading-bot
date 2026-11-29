@@ -10,7 +10,12 @@ LIMITATIONS
   |dP| > 8 x trailing ewm std(dP) ("roll gap"). This also kills a few genuine crash days and misses small
   roll gaps (contango/backwardation carry is silently mixed into returns).
 - Contract specs, commissions and ticks are UNVERIFIED constants (see SPECS). No margin modelling; idle cash earns 0.
-- Sizing uses fixed (non-compounding) capital, as Carver does for a fixed-size account.
+- Sizing compounds: positions at close t are sized on equity_t; daily return = pnl_t / equity_{t-1}. Every curve
+  (strategy, fractional, benchmarks, walk-forward) uses this one convention.
+- 60/40 benchmark is PRICE-ONLY ES=F/ZN=F front-month: ZN loses roll-down/carry (~1.5-2 %/yr understated) and cash
+  earns 0, so 60/40 (and the blends) are understated vs a total-return 60/40.
+- Micros mostly launched 2019-2023 (MES/MNQ/M2K/MYM 2019, MGC ~2010, MCL 2021, MNG/MHG 2022-23); pre-2019 integer
+  sizing at small capital is NOT achievable in reality. Ags (full-size only) are rarely tradable at $100k.
 """
 import argparse
 import os
@@ -129,7 +134,7 @@ def buffered_integer(ideal: np.ndarray, width: np.ndarray, integer=True) -> np.n
 
 def simulate(px, capital=100_000, vol_target=0.20, speeds="all", long_only=False, integer=True,
              fc=None, dP=None, idm_s=None):
-    """Returns dict(equity, pnl, contracts, ideal, costs). fc can override forecast (benchmarks)."""
+    """Returns dict(equity, pnl, ret, contracts, ideal, costs). Equity compounds (sized on current equity). fc can override forecast (benchmarks)."""
     if dP is None:
         dP, _ = clean_diffs(px)
     cols = px.columns
@@ -142,16 +147,37 @@ def simulate(px, capital=100_000, vol_target=0.20, speeds="all", long_only=False
     tick = pd.Series({c: SPECS[c][3] for c in cols})
     comm = pd.Series({c: COMM["micro" if SPECS[c][4] else "full"] for c in cols})
     ann_pvol = dP.ewm(span=VOL_SPAN, min_periods=20).std() * 16          # $-free annual price vol
-    unit = pd.DataFrame(np.outer(idm_s, vol_target * capital * w), px.index, cols) / (ann_pvol * mult)  # contracts @ f=1
-    unit = unit.replace([np.inf, -np.inf], np.nan)
-    ideal = fc * unit
-    held = pd.DataFrame(buffered_integer(ideal.to_numpy(), (BUFFER * unit.abs()).to_numpy(), integer),
-                        index=px.index, columns=cols)
-    pnl_i = held.shift(1) * dP.fillna(0) * mult
-    costs = held.diff().fillna(held).abs() * (comm + tick * mult)
-    pnl = (pnl_i - costs).sum(axis=1).fillna(0)
-    eq = capital + pnl.cumsum()
-    return dict(equity=eq, pnl=pnl, contracts=held, ideal=ideal, costs=costs.sum(axis=1), pnl_i=pnl_i)
+    # contracts at forecast 1 per $1 of equity
+    unit_pc = pd.DataFrame(np.outer(idm_s, vol_target * w), px.index, cols) / (ann_pvol * mult)
+    unit_pc = unit_pc.replace([np.inf, -np.inf], np.nan)
+    F, U = fc.reindex(columns=cols).to_numpy(float), unit_pc.to_numpy(float)
+    D = dP.reindex(columns=cols).fillna(0).to_numpy(float)
+    m_, cpc = mult.to_numpy(float), (comm + tick * mult).to_numpy(float)
+    n, k = F.shape
+    held = np.zeros((n, k)); ideal = np.full((n, k), np.nan); pnl_i = np.zeros((n, k)); cost = np.zeros((n, k))
+    eq = np.empty(n); cur = np.zeros(k); E = float(capital)
+    for t in range(n):
+        if t:
+            pnl_i[t] = cur * D[t] * m_
+            E += pnl_i[t].sum()
+        Eu = max(E, 0.0)
+        tgt, wdt = F[t] * U[t] * Eu, BUFFER * np.abs(U[t]) * Eu
+        ideal[t] = tgt
+        ok = ~np.isnan(tgt)
+        tgt, wdt = np.where(ok, tgt, 0.0), np.where(ok, wdt, 0.0)
+        move = np.abs(tgt - cur) > (np.maximum(wdt, 0.5) if integer else wdt)
+        new = np.where(move, np.round(tgt) if integer else tgt, cur)
+        cost[t] = np.abs(new - cur) * cpc
+        E -= cost[t].sum()
+        cur = new
+        held[t] = cur
+        eq[t] = E
+    df = lambda a: pd.DataFrame(a, px.index, cols)
+    held, ideal, pnl_i, costs = df(held), df(ideal), df(pnl_i), df(cost)
+    eq = pd.Series(eq, px.index)
+    pnl = eq.diff().fillna(eq.iloc[0] - capital)
+    ret = pnl / eq.shift(1).fillna(capital)
+    return dict(equity=eq, pnl=pnl, ret=ret, contracts=held, ideal=ideal, costs=costs.sum(axis=1), pnl_i=pnl_i)
 
 
 # ---------------------------------------------------------------- validation
@@ -193,7 +219,37 @@ def _md(df, fmt="{:.3f}"):
     return "\n".join(lines)
 
 
-def run(capital=100_000, vol_target=0.20, quick=False, out="results"):
+def sharpe_se(sharpe, years):
+    """Approx. standard error of an annualised Sharpe (Lo 2002, iid): sqrt((1 + 0.5 S^2) / years)."""
+    return float(np.sqrt((1 + 0.5 * sharpe ** 2) / years))
+
+
+def _row(r, capital=1.0):
+    r = r.fillna(0)
+    st = _stats(_eq_from_ret(r, capital))
+    yrs = (r.index[-1] - r.index[0]).days / 365.25
+    yr = (1 + r).groupby(r.index.year).prod() - 1
+    st.update(sharpe_se=sharpe_se(st["sharpe"], yrs),
+              **{f"y{y}": float(yr.get(y, np.nan)) for y in (2008, 2020, 2022)})
+    return st
+
+
+def blends(r6040: pd.Series, r_trend: pd.Series) -> pd.DataFrame:
+    """Daily-rebalanced blends of 60/40 and trend. Vol-matched trend is scaled to the 60/40 full-window vol
+    (in-sample scalar: a presentation choice, not a tradable parameter)."""
+    idx = r6040.dropna().index.intersection(r_trend.dropna().index)
+    a, t = r6040.reindex(idx).fillna(0), r_trend.reindex(idx).fillna(0)
+    tv_ = t * (a.std() / t.std())
+    rows = {"100% 60/40": a, "100% trend L/S": t, "70/30 60/40+trend": 0.7 * a + 0.3 * t,
+            "50/50 60/40+trend": 0.5 * a + 0.5 * t, "70/30 vol-matched trend": 0.7 * a + 0.3 * tv_,
+            "50/50 vol-matched trend": 0.5 * a + 0.5 * tv_}
+    tbl = pd.DataFrame({k: _row(v) for k, v in rows.items()}).T
+    tbl["corr_vs_6040"] = [float(v.corr(a)) for v in rows.values()]
+    return tbl
+
+
+def run(capital=100_000, vol_target=0.20, quick=False,
+        out="/Users/jorge/Desktop/open_projects/Trading-bot/results"):
     px = load()
     if quick:
         px = px.loc["2012":]
@@ -202,78 +258,91 @@ def run(capital=100_000, vol_target=0.20, quick=False, out="results"):
     idm_s = idm(dP, w)
     common = dict(dP=dP, idm_s=idm_s, vol_target=vol_target)
 
-    # strategies (integer contracts at chosen capital)
-    cfg = {(s, lo): simulate(px, capital, speeds=s, long_only=lo, **common)
+    # PRIMARY (fixed, no switching): long/short, all speeds
+    main = simulate(px, capital, speeds="all", long_only=False, **common)
+    # secondary: walk-forward over speeds x long_only
+    cfg = {(s, lo): (main if (s, lo) == ("all", False) else simulate(px, capital, speeds=s, long_only=lo, **common))
            for s in SPEEDS for lo in (False, True)}
-    main = cfg[("all", False)]
-    rets = {f"{s}{'_LO' if lo else ''}": r["pnl"] / capital for (s, lo), r in cfg.items()}
+    rets = {f"{s}{'_LO' if lo else ''}": r["ret"] for (s, lo), r in cfg.items()}
     oos_r, chosen = walk_forward(rets)
+    picks = pd.Series([k for _, k in chosen]).value_counts()
 
-    # benchmarks
+    # benchmarks (same compounding convention)
     bh = simulate(px, capital, fc=pd.DataFrame(1.0, px.index, px.columns).where(px.ffill().notna()),
                   integer=False, **common)
     r_px = px.ffill().pct_change(fill_method=None)
     r6040 = (0.6 * r_px["ES=F"] + 0.4 * r_px["ZN=F"]).where(lambda s: s.abs() < 0.2, 0)
-    bench = {"bh_ew_volscaled": bh["equity"], "60_40_ES_ZN": _eq_from_ret(r6040, capital)}
+    bench_r = {"bh_ew_volscaled": bh["ret"], "60_40_ES_ZN (price-only)": r6040}
+    frac = simulate(px, capital, integer=False, **common)
 
-    start_oos = oos_r.index[0]
-    rows = {"trend_v2 (all, L/S)": _stats(main["equity"]),
-            "trend_v2 long-only": _stats(cfg[("all", True)]["equity"]),
-            **{k: _stats(v) for k, v in bench.items()}}
-    full_tbl = pd.DataFrame(rows).T
-    oos_eq = _eq_from_ret(oos_r, capital)
-    oos_rows = {"WF OOS trend_v2": _stats(oos_eq),
-                "trend_v2 all L/S (same window)": _stats(main["equity"].loc[start_oos:]),
-                **{k + " (same window)": _stats(v.loc[start_oos:]) for k, v in bench.items()}}
-    oos_tbl = pd.DataFrame(oos_rows).T
+    full_tbl = pd.DataFrame({"trend_v2 L/S all speeds (PRIMARY)": _row(main["ret"]),
+                             "trend_v2 L/S fractional": _row(frac["ret"]),
+                             "trend_v2 long-only": _row(cfg[("all", True)]["ret"]),
+                             **{k: _row(v) for k, v in bench_r.items()}}).T
+    s0 = oos_r.index[0]
+    oos_tbl = pd.DataFrame({"WF OOS (config switching)": _row(oos_r),
+                            "PRIMARY L/S all (same window)": _row(main["ret"].loc[s0:]),
+                            **{k + " (same window)": _row(v.loc[s0:]) for k, v in bench_r.items()}}).T
+    blend_tbl = blends(r6040, main["ret"])
 
-    # annual returns (on fixed capital for trend; compounding for benchmarks)
-    ann = pd.DataFrame({"trend_v2": main["pnl"].groupby(main["pnl"].index.year).sum() / capital,
-                        "wf_oos": oos_r.groupby(oos_r.index.year).sum(),
-                        **{k: v.groupby(v.index.year).last() / v.groupby(v.index.year).first() - 1
-                           for k, v in bench.items()}})
+    ann = pd.DataFrame({"trend_v2": main["ret"], "wf_oos": oos_r, **bench_r}).fillna(0)
+    ann = (1 + ann).groupby(ann.index.year).prod() - 1
     ann.index.name = "year"
     crisis = ann.loc[[y for y in (2008, 2020, 2022) if y in ann.index]]
 
-    # capital realism
+    # capital realism (primary config)
     cap_rows = {}
-    frac = simulate(px, capital, integer=False, **common)
     for c in (10_000, 25_000, 50_000, 100_000, 250_000):
         si = simulate(px, c, **common)
         sf = simulate(px, c, integer=False, **common)
         last = si["contracts"].iloc[-504:]
-        ri, rf = si["pnl"] / c, sf["pnl"] / c
+        ri, rf = si["ret"], sf["ret"]
         cap_rows[f"{c:,}"] = dict(sharpe_int=_stats(si["equity"])["sharpe"], sharpe_frac=_stats(sf["equity"])["sharpe"],
-                                  cagr_int=ri.mean() * 252, n_instr=len(px.columns),
+                                  cagr_int=_stats(si["equity"])["cagr"], n_instr=len(px.columns),
                                   traded_last2y=int((last.abs().sum() > 0).sum()),
                                   pct_days_any_pos=float((si["contracts"].abs().sum(axis=1) > 0).mean()),
                                   tracking_err=float((ri - rf).std() * np.sqrt(252)),
                                   corr_int_frac=float(ri.corr(rf)),
-                                  cost_pa=float(si["costs"].mean() * 252 / c))
+                                  cost_pa=float((si["costs"] / si["equity"].shift(1).fillna(c)).mean() * 252))
     cap_tbl = pd.DataFrame(cap_rows).T
     cap_tbl.index.name = "capital"
 
     os.makedirs(out, exist_ok=True)
-    eqdf = pd.DataFrame({"strategy": main["equity"], "oos_strategy": oos_eq, "strategy_fractional": frac["equity"],
-                         **bench})
+    eqdf = pd.DataFrame({"strategy": main["equity"], "oos_strategy": _eq_from_ret(oos_r, capital),
+                         "strategy_fractional": frac["equity"],
+                         **{k: _eq_from_ret(v, capital) for k, v in bench_r.items()}})
     eqdf.to_csv(os.path.join(out, "equity_trend_v2.csv"))
     gaps = gap.sum().sort_values(ascending=False)
     rep = [f"# Trend v2 — EWMAC CTA on CME futures\n",
            f"Capital {capital:,} USD, vol target {vol_target:.0%}, {len(px.columns)} instruments, "
            f"{px.index[0].date()} → {px.index[-1].date()}. Integer contracts (micros where available), "
-           f"buffer {BUFFER:.0%}, costs = commission + 1 tick/side. Cash earns 0.\n",
+           f"buffer {BUFFER:.0%}, costs = commission + 1 tick/side. Equity compounds: positions sized on current "
+           "equity, daily return = pnl_t / equity_(t-1), identical for every curve. Cash earns 0.\n",
            f"Instruments: {', '.join(px.columns)}\n",
-           "## Full sample\n", _md(full_tbl), "\n## Walk-forward OOS (train 5y / test 1y; pick speeds x long_only by Sharpe)\n",
-           _md(oos_tbl), "\nChosen: " + ", ".join(f"{d}:{k}" for d, k in chosen) + "\n",
+           "## Headline — fixed configuration: long/short, all four speeds (no config switching)\n",
+           _md(full_tbl), "\nsharpe_se ≈ sqrt((1+0.5·S²)/years) (iid approximation; real SE is larger with "
+           "autocorrelation/fat tails).\n",
+           "## Blend with 60/40 (daily rebalanced)\n", _md(blend_tbl),
+           "\nVol-matched = trend scaled to the 60/40's full-window vol (in-sample scalar). Judge differences "
+           "against sharpe_se: two Sharpes within ~1 SE of each other are not distinguishable.\n",
+           "## Secondary: walk-forward robustness (train 5y / test 1y; pick speeds × long_only by train Sharpe)\n",
+           _md(oos_tbl), "\nPicks: " + ", ".join(f"{k}×{v}" for k, v in picks.items()) +
+           " — when the selector mostly chooses long-only/slow it is a beta tilt, not a CTA, which is why it is "
+           "NOT the headline.\n\nChosen by year: " + ", ".join(f"{d}:{k}" for d, k in chosen) + "\n",
            "Reference (text only): SG Trend Index ~ Sharpe 0.3–0.6 over 2000–2024, strong 2008/2014/2022.\n",
            "## Crisis years\n", _md(crisis), "\n## Annual returns\n", _md(ann),
-           "\n## Capital realism (all speeds, L/S)\n", _md(cap_tbl),
+           "\n## Capital realism (primary: all speeds, L/S)\n", _md(cap_tbl),
+           "\n## Caveats\n- 60/40 bond leg is price-only ZN=F front-month: loses roll-down/carry (~1.5–2 %/yr "
+           "understated); cash earns 0 everywhere. Blends inherit this understatement.\n"
+           "- Micros mostly launched 2019–2023 (MES/MNQ/M2K/MYM 2019, MCL 2021, MNG/MHG 2022–23): pre-2019 "
+           "integer sizing at small capital uses contracts that did not exist and is not achievable.\n"
+           "- Ags (full-size only) are rarely tradable at $100k — see traded_last2y.\n",
            f"\n## Roll-gap filter\nZeroed {int(gap.sum().sum())} daily moves (>{GAP_K:g}x trailing vol). "
            f"Top: {', '.join(f'{k}:{v}' for k, v in gaps.head(6).items())}. Front-month `=F` series are not "
            "back-adjusted; small roll gaps and carry leak into returns. Specs/costs UNVERIFIED.\n"]
     with open(os.path.join(out, "report_trend_v2.md"), "w") as f:
         f.write("\n".join(rep))
-    return dict(full=full_tbl, oos=oos_tbl, cap=cap_tbl, crisis=crisis, chosen=chosen)
+    return dict(full=full_tbl, blend=blend_tbl, oos=oos_tbl, cap=cap_tbl, crisis=crisis, chosen=chosen)
 
 
 def main(argv=None):
@@ -284,7 +353,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     r = run(a.capital, a.vol_target, a.quick)
     pd.set_option("display.width", 200)
-    for k in ("full", "oos", "crisis", "cap"):
+    for k in ("full", "blend", "oos", "crisis", "cap"):
         print(f"\n== {k}\n", r[k].round(3))
 
 
