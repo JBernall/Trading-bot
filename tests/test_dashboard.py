@@ -56,3 +56,21 @@ def test_stop_and_resume(env):
     at.checkbox(key="ok_resume").check().run()
     at.button(key="resume").click().run()
     assert not (env / "KILL").exists()
+
+
+def test_positions_use_last_prices(tmp_path, monkeypatch):
+    import json, sqlite3
+    from streamlit.testing.v1 import AppTest
+    from bot.contracts import SCHEMA
+    db = tmp_path / "bot.db"
+    con = sqlite3.connect(db)
+    con.executescript(SCHEMA)
+    con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO positions VALUES ('GLD', 10, 100, '2026-11-20', 95, 1e309, 0, 1)")
+    con.execute("INSERT INTO meta VALUES ('last_prices', ?)", (json.dumps({"date": "2026-11-27", "prices": {"GLD": 110.0}}),))
+    con.commit(); con.close()
+    monkeypatch.setenv("BOT_DB", str(db)); monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
+    monkeypatch.setenv("BOT_RESULTS", str(tmp_path))
+    at = AppTest.from_file("bot/dashboard.py", default_timeout=30).run()
+    pos = [d.value for d in at.dataframe if "ticker" in d.value.columns][0]
+    assert pos["P&L %"].iloc[0] == 10.0

@@ -38,6 +38,14 @@ def last_run():
         return {}
 
 
+def last_prices() -> dict:
+    m = q("SELECT value FROM meta WHERE key='last_prices'")
+    try:
+        return json.loads(m.iloc[0, 0]).get("prices", {}) if len(m) else {}
+    except Exception:
+        return {}
+
+
 def pct(x):
     return f"{x * 100:+.1f} %".replace(".", ",").replace("-", "−")
 
@@ -130,7 +138,7 @@ def live():
     st.subheader("Posiciones")
     if len(pos):
         t = pd.DataFrame({"ticker": pos.ticker, "cantidad": pos.qty, "entrada": pos.entry_price,
-                          "precio actual": pos.entry_price, "stop": pos.stop})
+                          "precio actual": pos.ticker.map(last_prices()).fillna(pos.entry_price), "stop": pos.stop})
         t["P&L %"] = (t["precio actual"] / t.entrada - 1) * 100
         t["dist. stop %"] = (t["precio actual"] / t.stop - 1) * 100
         st.dataframe(t.style.format(precision=2).map(
