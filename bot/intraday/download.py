@@ -245,7 +245,8 @@ def main(argv=None):
         check(csv_path(a.out, a.ticker.lstrip("@"), a.interval))
         return
     start = pd.Timestamp(a.start, tz=NY)
-    end = pd.Timestamp(a.end, tz=NY) if a.end else pd.Timestamp.now(tz=NY).floor("min")
+    # free Alpaca plans reject SIP data from the last 15 minutes -> default end 16 min ago
+    end = pd.Timestamp(a.end, tz=NY) if a.end else (pd.Timestamp.now(tz=NY) - pd.Timedelta(minutes=16)).floor("min")
     if a.source == "alpaca":
         n = download_alpaca(a.ticker, a.interval, start, end, a.out, a.feed)
     else:
