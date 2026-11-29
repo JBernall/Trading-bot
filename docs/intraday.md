@@ -62,7 +62,7 @@ Runner: `bot/intraday/live.py` (servicio `intraday` en `docker-compose.yml`, hor
 - Cuenta paper de IBKR (prefijo `DU`) con permisos de futuros y **suscripción de datos en tiempo real CME** (MNQ) activa también para la cuenta paper.
 - Capital ≥ ~50 000 $ para 1 contrato a 1×. Si no llega: heartbeat `capital insuficiente` y no opera.
 - Contrato: `Future('MNQ','CME')`, vencimiento más próximo con ≥8 días naturales restantes (`ROLL_DAYS = 8`).
-- En IB Gateway, "Master API client ID" = `IB_CLIENT_ID_INTRADAY_FLAT` (3) para que el job de cierre pueda cancelar órdenes del runner (client id 2).
+- "Master API client ID" = 3 (`IB_CLIENT_ID_INTRADAY_FLAT`) ya viene configurado en `docker-compose.yml` (`TWS_MASTER_CLIENT_ID`), para que el job de cierre pueda cancelar órdenes del runner (client id 2). Si usáis otro IB Gateway, ajustadlo a mano.
 
 **Cómo activarlo**: `INTRADAY_ENABLED=yes` en `/etc/trading-bot/app.env` y reiniciar el servicio **fuera de la sesión** (antes de 09:25 o después de 16:00 ET). Otras variables: `INTRADAY_LEVERAGE` (1), `INTRADAY_MAX_CONTRACTS` (1, se aplica a posición + órdenes en curso), `INTRADAY_SYMBOL` (MNQ), `IB_CLIENT_ID_INTRADAY` (2), `IB_CLIENT_ID_INTRADAY_FLAT` (3).
 

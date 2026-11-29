@@ -52,6 +52,8 @@ services:
       TWOFA_TIMEOUT_ACTION: restart
       RELOGIN_AFTER_TWOFA_TIMEOUT: "yes"
       AUTO_RESTART_TIME: "11:59 PM"
+      # client id 3 = intraday flatten-only job: as master it can see/cancel the runner's (id 2) orders
+      TWS_MASTER_CLIENT_ID: "3"
       TIME_ZONE: Europe/London
     secrets: [tws_password]
     # No ports published: API (4003 live / 4004 paper) reachable only on the internal network.
