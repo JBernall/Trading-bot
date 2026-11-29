@@ -31,6 +31,12 @@ Ninguna versión pasa los criterios de la Fase 2 (Sharpe OOS ≥ 0,8 y batir a l
 
 **Recomendación.** No poner capital real todavía. Pasar Lite a paper trading en IBKR UK ≥3 meses **como prueba operativa** (órdenes, datos, kill switch), no como prueba de que haya ventaja. En paralelo, ampliar el universo con mercados poco correlacionados (micro-futuros) y probar vol-targeting y combinación de horizontes. El objetivo realista, si alguna versión pasa la validación, es de un dígito bajo a un dígito medio anual sin apalancar.
 
+**Actualización (noviembre 2026, §10).** Dos líneas nuevas, ambas **dentro de muestra**:
+- **Tendencia v2 (CTA L/S en 26 micro-futuros, 2000–2026):** CAGR 4,0 %, Sharpe 0,299 ± 0,197, caída máx. −47,5 %; sola no demuestra ventaja. Como complemento sí aporta: gana en 2008, 2020 y 2022 (+41,4 %, +50,7 %, +28,5 %), su correlación con el 60/40 es −0,045 y un 70/30 (60/40 + tendencia) baja la caída máxima de −34,7 % a −19,4 %. La mejora del Sharpe (0,437 → 0,540) no es significativa. Con contratos enteros solo es la cartera diseñada con ≥ ~100.000 USD.
+- **Intradía apalancado (ORB, zona de ruido, Gao en SPY/QQQ):** sin evidencia. Las cifras de 5 min cubren 45 días y no significan nada; en ~2,9 años de barras de 1 h nada es significativo y Gao pierde siempre. La palanca multiplica costes y caídas tanto como la ventaja. Solo la zona de ruido merece una prueba seria con datos de 1 min desde 2016.
+
+Recomendación ampliada: núcleo indexado/60-40 con un 20–30 % de tendencia L/S como complemento (si hay ≥ ~100.000 USD), e intradía solo tras pasar puertas de decisión (§10.4). **El 50 % anual sigue sin respaldo en ninguna línea.**
+
 ---
 
 ## 2. Tesis de inversión
@@ -295,6 +301,10 @@ Con la evidencia disponible, el 50 % anual **no se puede alcanzar**. Ni Lite ni 
    - Dinero real (Fase 4) solo si una variante supera la Fase 2 OOS (Sharpe ≥ 0,8 y bate a las dos referencias) **y** el paper trading termina sin errores operativos.
    - Capital inicial que se pueda perder entero, sin apalancar o a ×1–2, y ≥ 50.000 € para que los costes fijos no se coman la rentabilidad (o un servidor propio para recortarlos).
 4. **Qué nos haría cambiar de opinión:** un Sharpe OOS ≥ 0,8 estable en un universo más amplio, con pocas pruebas declaradas y repetido en un periodo de reserva (*hold-out*) que nadie haya visto. A la inversa, si el momentum de 12 meses sencillo sigue ganando a nuestras reglas, lo racional es operar ese momentum (o un fondo de tendencia) y no un sistema propio.
+5. **Actualización de noviembre 2026 (detalle y puertas en §10.4):**
+   - Las mejoras del punto 2 (micro-futuros, vol targeting, varios horizontes, cortos) ya se probaron en la **tendencia v2** (§10.1). Sola no supera la validación (Sharpe 0,299 ± 0,197, dentro de muestra), pero como **complemento del 20–30 % junto a un núcleo indexado/60-40** reduce caídas y pérdidas en crisis (§10.2). Requiere ≥ ~100.000 USD; por debajo, con contratos enteros no se replica una cartera diversificada.
+   - **Intradía:** ninguna estrategia tiene evidencia (§10.3). Siguiente paso: datos de 1 min SPY/QQQ 2016–hoy (Alpaca, gratis) → walk-forward con costes papel y conservador → solo si el Sharpe OOS tras costes es > 1 y estable, paper trading 3 meses a 1× → solo después, ≤ 2×.
+   - El objetivo del 50 % anual no lo respalda ninguna de las líneas investigadas.
 
 ---
 
@@ -350,3 +360,113 @@ Las exposiciones (0,69 y 0,342) y la financiación (6,0 %) son las que aparecen 
 - **Dentro de muestra:** resultados en los mismos datos con los que se diseñó o ajustó la estrategia. Son optimistas por construcción.
 - **Kill switch:** parada automática del bot al superar una pérdida límite (−25 % desde máximos o −5 % en un día).
 - **Exposición bruta:** fracción media del capital invertida en posiciones.
+
+---
+
+## 10. Anexo: nuevas líneas de investigación (noviembre 2026)
+
+Los propietarios pidieron (a) mejorar la vía de tendencia **como complemento de cartera** y (b) explorar operativa intradía con apalancamiento alto. Fuentes de todas las cifras de este anexo: `results/report_trend_v2.md`, `results/equity_trend_v2.csv`, `results/report_intraday_{QQQ,SPY}_{5m,1h}.md`, `docs/research_intraday.md` y `docs/intraday.md`. La figura f la genera `scripts/make_figures.py`. Salvo el walk-forward de §10.1, **nada de este anexo es fuera de muestra**.
+
+### 10.1 Tendencia v2: un CTA en micro-futuros (`bot/trend_v2.py`)
+
+**Diseño.** Seguimiento de tendencia al estilo CTA (Carver; Moskowitz, Ooi y Pedersen) sobre 26 futuros CME (índices, metales, energía, tipos, divisas y agrícolas):
+- Señal EWMAC (cruce de medias exponenciales) en **4 velocidades** (8/32, 16/64, 32/128 y 64/256 días), escaladas y limitadas a ±2; **largo y corto**.
+- **Vol targeting del 20 %** anual a nivel de cartera, con multiplicador de diversificación (**IDM**, tope 2,5).
+- **Contratos enteros** (micros donde existen) con un **buffer del 10 %** para no operar cambios pequeños. Costes: comisión + 1 tick por lado (sin verificar).
+- Capital 100.000 USD, 2000-01-03 → 2026-11-27 (≈27 años; 2000 es calentamiento). Capital compuesto; el efectivo no rinde.
+
+**Resultado principal: configuración fija L/S con las 4 velocidades, sin cambiar de configuración.** Muestra completa: no se eligió por walk-forward, pero el diseño se hizo conociendo la literatura y estos años, así que es **dentro de muestra**.
+
+| | CAGR | Volatilidad | Sharpe ± SE | Caída máx. | 2008 | 2020 | 2022 |
+|---|---|---|---|---|---|---|---|
+| **Tendencia v2 L/S (principal)** | 4,0 % | 19,7 % | 0,299 ± 0,197 | −47,5 % | +41,4 % | +50,7 % | +28,5 % |
+| Tendencia v2 solo largos | 7,3 % | 16,8 % | 0,501 ± 0,205 | −58,1 % | +27,8 % | +37,3 % | +1,9 % |
+| Comprar y mantener (equiponderado, vol escalada) | 9,6 % | 17,4 % | 0,612 ± 0,210 | −58,8 % | −6,0 % | +25,5 % | −24,6 % |
+| 60/40 ES/ZN (solo precio) | 4,3 % | 11,1 % | 0,437 ± 0,202 | −34,7 % | −20,5 % | +14,4 % | −16,4 % |
+
+SE ≈ √((1 + 0,5·S²)/años), aproximación iid; el error real es mayor. El Sharpe de 0,299 está a ~1,5 SE de cero: **por sí sola, la tendencia v2 no demuestra ventaja**. La versión solo largos (mayormente beta) gana más CAGR pero cae más. Lo que sí hace la versión L/S es ganar en los tres años de crisis (2008, 2020, 2022) en que el 60/40 pierde, con una **correlación con el 60/40 de −0,045**. También tiene años muy malos: −17,0 % en 2012, −17,4 % en 2016 y cuatro años negativos seguidos en 2023–2026 (−11,4 %, −8,6 %, −4,1 % y −8,6 %; 2026 parcial). Como referencia (solo texto, sin verificar), el SG Trend Index tuvo un Sharpe de ~0,3–0,6 en 2000–2024.
+
+**Walk-forward (secundario; 5 años de entrenamiento / 1 de prueba, OOS 2005–2026).** Eligiendo velocidades y largo/corto por el Sharpe de entrenamiento: CAGR 4,7 %, vol 20,0 %, Sharpe 0,330 ± 0,219, caída máx. −53,5 % y **−1,5 % en 2022**. En la misma ventana, la configuración fija da Sharpe 0,348 y el 60/40, 0,540. El selector eligió solo largos en 16 de 22 años (slow_LO×7, all_LO×5, fast_LO×4): en la práctica es una inclinación a beta, no un CTA, y pierde justo la protección en crisis. Por eso **no** se usa como cifra principal.
+
+**Realismo de capital (configuración principal, contratos enteros frente a fraccionales):**
+
+| Capital (USD) | Sharpe enteros | Sharpe fraccional | CAGR enteros | Instrumentos operados en los últimos 2 años (de 26) | % días con alguna posición | Corr. enteros/fraccional | Coste/año |
+|---|---|---|---|---|---|---|---|
+| 10.000 | 0,227 | 0,238 | 1,8 % | 5 | 68,8 % | 0,545 | 0,7 % |
+| 25.000 | 0,310 | 0,238 | 3,6 % | 14 | 93,2 % | 0,848 | 1,1 % |
+| 50.000 | 0,392 | 0,238 | 5,6 % | 23 | 93,9 % | 0,933 | 1,4 % |
+| 100.000 | 0,299 | 0,238 | 4,0 % | 24 | 94,3 % | 0,953 | 1,6 % |
+| 250.000 | 0,229 | 0,238 | 2,6 % | 25 | 96,2 % | 0,986 | 1,7 % |
+
+Por debajo de ~100.000 USD la cartera operada **no es la diseñada**: con 10.000 USD solo se mueven 5 instrumentos y con 25.000, 14. Que el Sharpe con 50.000 (0,392) supere al fraccional (0,238) es ruido del redondeo, no una ventaja: todas las diferencias entre filas caben en 1 SE (~0,2). Además, los micros se lanzaron sobre todo en 2019–2023 (MES/MNQ/M2K/MYM 2019, MCL 2021, MNG/MHG 2022–23): **el dimensionado entero con poco capital antes de 2019 usa contratos que no existían** y no era replicable. Los agrícolas (solo tamaño completo) apenas se pueden operar con 100.000 USD.
+
+**Advertencias de datos.** Las series `=F` de yfinance son el contrato más cercano **sin ajustar por rolls**: cada roll crea un salto falso. Se anularon 117 movimientos diarios mayores de 8× la volatilidad reciente (sobre todo HE=F 57, PL=F 22 y LE=F 12). Eso también borra algún día real de crisis y deja pasar saltos pequeños (el carry se mezcla con la rentabilidad). La pata de bonos del 60/40 es solo precio (ZN=F) y pierde el carry/roll-down (~1,5–2 %/año infravalorado), así que el 60/40 y las mezclas están infravalorados. Especificaciones de contratos y costes **sin verificar**.
+
+### 10.2 Cartera combinada: 60/40 + tendencia
+
+Mezclas con rebalanceo diario, misma muestra 2000–2026 (dentro de muestra). "Vol-igualada" = tendencia escalada a la volatilidad del 60/40 en toda la ventana (escalar elegido dentro de muestra).
+
+| | CAGR | Volatilidad | Sharpe ± SE | Caída máx. | 2008 | 2020 | 2022 | Corr. con 60/40 |
+|---|---|---|---|---|---|---|---|---|
+| 100 % 60/40 | 4,3 % | 11,1 % | 0,437 ± 0,202 | −34,7 % | −20,5 % | +14,4 % | −16,4 % | 1,000 |
+| 100 % tendencia L/S | 4,0 % | 19,7 % | 0,299 ± 0,197 | −47,5 % | +41,4 % | +50,7 % | +28,5 % | −0,045 |
+| **70/30 60/40 + tendencia** | 4,8 % | 9,5 % | 0,540 ± 0,206 | −19,4 % | −3,9 % | +25,7 % | −3,5 % | 0,785 |
+| 50/50 60/40 + tendencia | 4,9 % | 11,1 % | 0,484 ± 0,204 | −24,2 % | +8,2 % | +33,1 % | +5,4 % | 0,460 |
+| 70/30 vol-igualada | 4,1 % | 8,3 % | 0,528 ± 0,206 | −21,0 % | −8,5 % | +18,8 % | −7,0 % | 0,916 |
+| 50/50 vol-igualada | 3,9 % | 7,7 % | 0,532 ± 0,206 | −14,1 % | −0,1 % | +21,4 % | −0,6 % | 0,691 |
+
+![Figura f: 60/40 + tendencia, capital y caídas](img/f_blend.png)
+
+**Conclusión.** La parte robusta es la **reducción de la caída máxima y el comportamiento en crisis**: con un 30 % en tendencia, la caída máxima pasa de −34,7 % a −19,4 %, y 2008 y 2022 pasan de −20,5 % y −16,4 % a −3,9 % y −3,5 %. Se debe a la correlación casi nula y a que la tendencia ganó en esos años concretos, algo con respaldo en la literatura que no depende de afinar parámetros. En cambio, la **mejora del Sharpe no es significativa**: 0,540 frente a 0,437 es ~0,5 SE. El CAGR sube solo de 4,3 % a 4,8 %. Es un seguro de cartera razonable, no un motor de rentabilidad.
+
+### 10.3 Intradía apalancado (`bot/intraday/`)
+
+**Tasas base (de `docs/research_intraday.md`, SIN VERIFICAR, del conocimiento del modelo).** Menos del 1 % de los day traders minoristas de Taiwán ganó de forma consistente tras comisiones (Barber et al., 1992–2006). En Brasil, el 97 % de quienes operaron ≥300 días en el mini-índice perdió (Chague et al., 2019). El 74–89 % de las cuentas minoristas de CFDs pierde (ESMA/FCA). Además, la prima de la renta variable se gana sobre todo de noche (Lou, Polk y Skouras, 2019): un bot intradía largo renuncia a ella.
+
+**Estrategias probadas** (todas cierran al cierre de la sesión; ejecución a la apertura de la barra siguiente; el stop gana al objetivo dentro de la barra; límite de pérdida diaria −3 %):
+- **A. ORB 5 min** (*opening range breakout*, Zarattini y Aziz, 2023): stop en el rango y objetivo 10R, más una variante con stop del 10 % del ATR. Solo con barras de 5 min o menos.
+- **B. Zona de ruido** (Zarattini, Aziz y Barbon, 2024): ruptura de una banda de "ruido" intradía con salida dinámica. En 1 h se comprueba cada hora (adaptación).
+- **C. Momentum intradía de Gao et al. (2018)**: la primera media hora predice la última. En 1 h usa la barra 09:30–10:30.
+
+Topes de apalancamiento 1×, 2× y 4×. Con un 1 % de riesgo y stops de ~0,1–0,3 % del precio, el tamaño basado en riesgo pide 3–10×, así que **manda el tope**: el riesgo efectivo por operación es stop % × palanca, no el 1 %. Dos escenarios de costes por lado: **conservador** = $0,0035/acción + 1 pb de deslizamiento; **papel** = $0,0035/acción + $0,001/acción. Datos de yfinance ajustados, modo ETF (acciones fraccionales).
+
+**Resultados (todo dentro de muestra, sin walk-forward, parámetros de los artículos; extracto a 1×):**
+
+| Muestra | Estrategia | Costes | Días | Sharpe | CAGR | Caída máx. | Arrastre costes/año | Años para t = 2 |
+|---|---|---|---|---|---|---|---|---|
+| QQQ 5 min (45 días) | A. ORB 10R | conservador | 45 | −0,40 | −6,4 % | −5,7 % | 5,3 % | 25,2 |
+| QQQ 5 min (45 días) | B. Zona de ruido | conservador | 45 | 2,47 | +33,9 % | −2,3 % | 4,6 % | 0,7 |
+| QQQ 5 min (45 días) | C. Gao | conservador | 59 | −2,90 | −10,7 % | −4,1 % | 5,3 % | 0,5 |
+| SPY 5 min (45 días) | A. ORB 10R | conservador | 45 | 1,71 | +20,4 % | −2,9 % | 5,3 % | 1,4 |
+| SPY 5 min (45 días) | A. ORB ATR10 % | conservador | 45 | 1,33 | +14,2 % | −2,0 % | 5,3 % | 2,3 |
+| SPY 5 min (45 días) | B. Zona de ruido | conservador | 45 | 2,21 | +23,3 % | −2,0 % | 5,5 % | 0,8 |
+| QQQ 1 h (~2,9 años) | B. Zona de ruido | conservador | 715 | 0,41 | +3,2 % | −9,6 % | 3,3 % | 24,3 |
+| QQQ 1 h (~2,9 años) | B. Zona de ruido | papel | 715 | 0,77 | +6,4 % | −7,2 % | 0,3 % | 6,8 |
+| QQQ 1 h (~2,9 años) | C. Gao | conservador | 729 | −1,75 | −7,3 % | −20,6 % | 5,3 % | 1,3 |
+| SPY 1 h (~2,9 años) | B. Zona de ruido | conservador | 715 | −0,66 | −3,9 % | −15,6 % | 3,6 % | 9,3 |
+| SPY 1 h (~2,9 años) | B. Zona de ruido | papel | 715 | −0,08 | −0,6 % | −10,1 % | 0,2 % | 628,7 |
+| SPY 1 h (~2,9 años) | C. Gao | conservador | 729 | −2,24 | −7,5 % | −20,4 % | 5,3 % | 0,8 |
+
+Cómo leerla:
+- **5 min = 60 sesiones (2026-09-03 → 2026-11-27), 45 días operables tras el calentamiento: estadísticamente no significa nada.** Con 0,24 años, solo un |Sharpe| > 4,1 se distinguiría de cero: ningún resultado positivo lo alcanza (solo Gao en SPY lo supera, en negativo: −8,44 conservador, −6,52 papel). Los CAGR anualizados de dos dígitos salen de un trimestre.
+- **1 h (2024-01-02 → 2026-11-27, 730 sesiones, ~2,9 años) son proxies**: ORB no se puede probar en 1 h, y B y C son adaptaciones horarias de reglas pensadas para minutos. Con 2,9 años solo un |Sharpe| > 1,2 sería distinguible de cero, y ninguna celda lo supera. Lo mejor es la zona de ruido en QQQ: 0,77 con costes papel y 0,41 con conservador. En SPY la misma regla pierde con ambos costes.
+- **Gao pierde en las cuatro muestras** y con ambos costes (p. ej. SPY 1 h papel 1×: Sharpe −0,82).
+- **Costes:** con ~315–500 vueltas de capital al año a 1×, el escenario conservador resta ~3–5 puntos al año, frente a 0,2–0,4 del papel. En QQQ 1 h, la diferencia entre "funciona" y "no funciona" es casi entera el supuesto de deslizamiento.
+- **Apalancamiento:** multiplica costes y caídas tanto como la ventaja. Zona de ruido QQQ 1 h conservador: a 1×, Sharpe 0,41, caída −9,6 % y arrastre 3,3 %; a 4×, Sharpe 0,42, caída −17,6 % y arrastre 6,6 %. Gao QQQ 1 h conservador: caída −20,6 % a 1× y −61,6 % a 4×, con un arrastre de 21,3 %/año. Si el Sharpe no cambia, la palanca solo amplía el resultado, sea cual sea su signo.
+- **Años necesarios para significación:** (2 / Sharpe)². Para la zona de ruido en QQQ 1 h harían falta 6,8 años (papel) o 24,3 años (conservador) con ese mismo Sharpe.
+
+**Qué se corrigió en el motor antes de estas cifras** (commit `cd9053c`): el rango de apertura de 5 min se calcula igual con barras de 1 o 5 min (y ORB se omite con barras mayores); CSV con zona horaria correcta; la apertura de sesión sale del calendario NYSE (se registran las sesiones sin barra de 09:30, aquí 0); dos escenarios de costes explícitos; y el modo futuros solo se activa con un CSV real de MES/MNQ, de modo que los precios del ETF nunca se escalan a un proxy de futuros.
+
+**Conclusión.** **No hay evidencia todavía** de una ventaja intradía. Las únicas cifras llamativas vienen de 45 días; en ~2,9 años de barras horarias nada es significativo y dos de las tres estrategias pierden. La única candidata que merece una prueba seria es la **ruptura de la zona de ruido**, y solo con muchos años de datos de minuto. El apalancamiento multiplica costes y caídas tanto como la ventaja: no convierte una regla sin ventaja demostrada en una rentable.
+
+### 10.4 Qué se debería hacer (plan con puertas de decisión)
+
+1. **Cartera: núcleo indexado / 60-40 + 20–30 % en tendencia L/S como complemento.** El argumento es la reducción de caídas y la protección en crisis (§10.2), no más rentabilidad. Requiere **capital ≥ ~100.000 USD** para micro-futuros. Por debajo, una cartera de tendencia diversificada **no es replicable con contratos enteros** (5 instrumentos con 10.000 USD, 14 con 25.000). En ese caso, lo honesto es un fondo o ETF de tendencia gestionado, o renunciar al complemento, no un sistema propio con unos pocos contratos. Antes de dinero real: repetir el backtest con futuros ajustados por roll (p. ej. Databento) y hacer paper trading de la operativa de rolls y márgenes.
+2. **Intradía, por puertas:**
+   - **Puerta 1, datos:** descargar SPY y QQQ en 1 min desde 2016 hasta hoy con Alpaca (gratis, feed IEX; `docs/intraday.md`).
+   - **Puerta 2, validación:** walk-forward con costes "papel" y "conservador", empezando por la zona de ruido. Se pasa solo si el **Sharpe OOS > 1 tras costes** y es estable entre años y entre SPY y QQQ.
+   - **Puerta 3:** **paper trading 3 meses a 1×**, comparando el deslizamiento real con el supuesto.
+   - **Solo después**, considerar como máximo **2×**.
+3. **Criterios de abandono:** se abandona el intradía si el Sharpe OOS tras costes conservadores es ≤ 1, si depende de un solo año o de un solo ETF, o si el deslizamiento en paper supera el del escenario conservador. Se abandona la tendencia como complemento si, con datos ajustados por roll, deja de mejorar la caída máxima y los años de crisis frente al 60/40, o si el capital es < ~100.000 USD y no hay un vehículo gestionado razonable.
+
+**El objetivo del 50 % anual sigue sin respaldo en ninguna línea.** La tendencia v2 da un CAGR de 4,0 % (4,8 % en la mezcla 70/30), y las cifras intradía de dos dígitos salen de 45 días sin significación estadística.
