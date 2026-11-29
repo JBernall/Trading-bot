@@ -103,3 +103,24 @@ El spread no aparece porque ya está descontado en la rentabilidad del backtest 
 Durante el **paper trading** solo se pagan AWS y los datos de mercado: **≈ 40–55 € al mes**.
 
 Comparación: el backtest de Mark 3 da 0,5 % anual (muestra completa) y 2,5 % fuera de muestra, **antes** de estos costes fijos. Con menos de ~50.000 € los costes superan la rentabilidad esperada. Una alternativa barata es ejecutar el bot en un ordenador propio siempre encendido (ahorra los ~400 € de AWS) a cambio de menos fiabilidad.
+
+---
+
+## 7. Cuenta de 5.000 $
+
+Capital inicial real de los propietarios: 5.000 $ (`INITIAL_CAPITAL`). Cálculo con las cifras de este documento (anuales, % de 5.000 $):
+
+| Concepto | Coste / año | % de 5.000 $ | Fuente |
+|---|---|---|---|
+| AWS (§1: ~34–43 $/mes) | ≈ 408–516 $ | **≈ 8,2–10,3 %** | §1 (sin verificar) |
+| Datos de mercado (§2: ≈ 60–180 €/año) | ≈ 65–196 $ | ≈ 1,3–3,9 % | §2 (sin verificar); el CFD de QQQ necesita además datos de EE. UU. del subyacente (`docs/intraday.md` §8) |
+| Comisiones + deslizamiento, zona de ruido CFD QQQ (0,005 $/acción, **mín. 1 $/orden, verificado**) | — | ≈ 8,7–9,1 % | `results/report_small_account.md` (arrastre de costes OOS) |
+| Comisiones + spread, Lite B1 (mín. ~1 £, sin verificar) | — | ≈ 3,4 % | ídem, 2019–2026 |
+
+**Conclusión:** a 5.000 $ **solo el servidor de AWS ya cuesta ~8–10 % del capital al año**, más de lo que el backtest espera ganar con las estrategias activas tras comisiones (zona de ruido 2× OOS: +6,4 %/año; Lite B1 2019–26: +8,1 %). Sumando AWS y comisiones del intradía, los costes rondan el 17–19 % anual.
+
+Qué hacer:
+- Mientras sea paper, ejecutar el bot en un **ordenador propio con Docker** (`docs/docker.md`) o en la instancia más barata que funcione, y **apagar AWS cuando no se use** (`docs/guia-configuracion.md` §12 para desmontarlo).
+- Con dinero real en una cartera pasiva no hace falta servidor: unas pocas órdenes al año se pueden poner a mano.
+- Recomendación completa: `docs/paper.md` §11.
+

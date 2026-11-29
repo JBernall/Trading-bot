@@ -2,6 +2,10 @@
 
 Bot de seguimiento de tendencia sobre velas diarias que opera ETF (UCITS) en Interactive Brokers UK, una vez al día tras el cierre de EE. UU. Estado actual: **paper trading**; el backtest no pasa todavía los criterios para dinero real.
 
+## Si empiezas con 5.000 $
+
+Con 5.000 $ los costes fijos mandan: el mínimo de 1 $ por orden del CFD de QQQ supone ≈ 9 % del capital al año y el servidor en AWS otro ≈ 8–10 %, así que ninguna estrategia activa del repo es viable a ese tamaño. Recomendación: dinero real solo en pasivo (60/40 o índice global); el intradía con CFD de QQQ (`INTRADAY_INSTRUMENT=QQQ_CFD`), solo en paper y preferiblemente en local con Docker, para reunir evidencia de ejecución; reconsiderar lo activo con ≥ ~10.000–15.000 $ y un paper que cuadre con el backtest. Detalle: [docs/paper.md §11](docs/paper.md#11-cuenta-de-5000-), [docs/costes.md §7](docs/costes.md#7-cuenta-de-5000-), [results/report_small_account.md](results/report_small_account.md).
+
 ## Documentación
 
 | Documento | Para qué |
