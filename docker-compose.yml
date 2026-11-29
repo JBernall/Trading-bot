@@ -62,6 +62,25 @@ services:
     command: ["supercronic", "/app/deploy/crontab"]
     depends_on: [ib-gateway]
 
+  intraday:
+    <<: *app
+    command: ["supercronic", "/app/deploy/crontab.intraday"]
+    environment:
+      TZ: America/New_York
+      BOT_DB: /data/bot.db
+      BOT_KILL_FILE: /data/KILL
+      BOT_PAUSE_FILE: /data/PAUSE
+      TRADING_MODE: ${TRADING_MODE:-paper}
+      BOT_ALLOW_LIVE: ${BOT_ALLOW_LIVE:-no}
+      IB_HOST: ib-gateway
+      IB_PORT: ${IB_PORT:-4004}
+      IB_CLIENT_ID_INTRADAY: ${IB_CLIENT_ID_INTRADAY:-2}
+      INTRADAY_ENABLED: ${INTRADAY_ENABLED:-no}
+      INTRADAY_LEVERAGE: ${INTRADAY_LEVERAGE:-1}
+      INTRADAY_SYMBOL: ${INTRADAY_SYMBOL:-MNQ}
+      INTRADAY_MAX_CONTRACTS: ${INTRADAY_MAX_CONTRACTS:-1}
+    depends_on: [ib-gateway]
+
   dashboard:
     <<: *app
     command: ["streamlit", "run", "bot/dashboard.py", "--server.address", "0.0.0.0",

@@ -1,0 +1,4 @@
+# Run by supercronic in the `intraday` container. Noise-area paper trading on MNQ (bot/intraday/live.py).
+# Does nothing unless INTRADAY_ENABLED=yes; skips non-NYSE sessions; handles half-days (flat 12:55 ET).
+CRON_TZ=America/New_York
+25 9 * * 1-5 cd /data && python -m bot.intraday.live
