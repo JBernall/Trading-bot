@@ -188,3 +188,13 @@ Decisión pendiente de los dueños: paper trading de Lite como prueba operativa 
 **Intradía** (`python -m bot.intraday`): ORB, zona de ruido, Gao. Sin datos suficientes (45 días en 5 min; 2,9 años en 1 h). Única candidata: zona de ruido. Siguiente paso: descargar 1 min 2016–hoy con Alpaca (`python -m bot.intraday.download`, clave gratuita) y validar con walk-forward antes de cualquier paper trading.
 
 El objetivo de 50 % anual sigue sin apoyo en ninguna línea.
+
+### 10.3 Intradía con datos reales y test preregistrado (2026-11-29)
+
+- Datos: Alpaca SIP 5 min, 2016–2026, 14 ETFs, 2742 sesiones completas (`python -m bot.intraday.download`).
+- Zona de ruido en **QQQ** pasa walk-forward 2019–2026 a 1× y 2× (Sharpe 1,18 con coste MNQ realista). Revisor: Sharpe real esperable ≈ 0,6 (0,4–0,8) por latencia, coste y pruebas múltiples.
+- Cartera 80 % zona de ruido + 20 % QQQ: Sharpe 1,52; a 4× ≈ 38–57 % anual en backtest (pesos elegidos viendo datos).
+- **Test preregistrado** (`docs/preregistro.md`, parámetros fijos, 12 mercados nuevos): **FALLA**. Solo XLK (tecnología) positivo; los otros 11 pierden. Cartera multi-mercado Sharpe −1,32; Kelly negativo → no operar.
+- Conclusión: la ventaja es específica del Nasdaq y no está validada como general. **El 50 % anual no está respaldado por ninguna configuración validada.**
+
+Listo para usar: cartera diaria (núcleo pasivo + 20–30 % tendencia en futuros) y experimento intradía MNQ 1× en paper (`INTRADAY_ENABLED=yes`), con salvaguardas revisadas. Nada de apalancamiento ni dinero real sin 6–12 meses de paper que cuadren con el backtest.
