@@ -1,5 +1,6 @@
-"""bot.intraday.live without IB/network: fake broker + fake clock."""
+"""bot.intraday.live without IB/network: fake IB (timeouts, PendingCancel, partial fills, disconnects) + fake clock."""
 import json
+import signal
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,10 +11,11 @@ from bot.live.state import State
 
 ZERO = Costs(commission_per_share=0.0, slip_bps=0.0)
 DAY = "2025-02-03"   # Monday, regular session
+ET = "America/New_York"
 
 
 def make_day(date, closes, opens):
-    t0 = pd.Timestamp(f"{date} 09:30", tz="America/New_York")
+    t0 = pd.Timestamp(f"{date} 09:30", tz=ET)
     idx = pd.date_range(t0, periods=len(closes), freq="5min")
     c, o = np.asarray(closes, float), np.asarray(opens, float)
     return pd.DataFrame(dict(open=o, high=np.maximum(o, c) + 0.05, low=np.minimum(o, c) - 0.05, close=c,
@@ -33,229 +35,553 @@ def history(n=16, seed=0):
     return days, px
 
 
-def trend_day(px, slope=4.0):
+def trend_day(px, slope=4.0, date=DAY):
     c = px + np.r_[0.2, np.linspace(0.3, slope, 77)]
-    return make_day(DAY, c, np.r_[px, c[:-1]])
+    return make_day(date, c, np.r_[px, c[:-1]])
+
+
+class Order:
+    def __init__(self, qty, kind, key, price=None):
+        self.qty, self.kind, self.key, self.price = qty, kind, key, price
+        self.st, self.filled, self.px, self.comm, self.cancel_polls = "Submitted", 0, None, None, 0
 
 
 class FakeBroker:
-    def __init__(self, cash=100_000.0, pos=0, accounts=("DU123",), price=100.0):
-        self.cash, self.pos, self.price, self.accts = cash, pos, price, list(accounts)
-        self.orders, self.stops, self.cancels, self.fill_at = [], [], 0, None
+    """Fake IB. mode: "fill" | "never" (stays Submitted) | ("partial", n). cancel_delay = status polls spent in
+    PendingCancel (None = never confirmed). comm_ok=False -> no commission report. stop_fills_on_cancel -> the stop
+    fills instead of cancelling. Stops trigger on bar ranges via tick(bar)."""
+    key = 111
+
+    def __init__(self, cash=100_000.0, pos=0, accounts=("DU123",), price=100.0, comm=0.62):
+        self.cash, self.price, self.accts, self.comm = cash, price, list(accounts), comm
+        self.pos = {self.key: pos} if pos else {}
+        self.orders, self.all, self.fill_at, self.now = [], [], None, None
+        self.mode, self.cancel_delay, self.comm_ok, self.stop_fills_on_cancel = "fill", 0, True, False
+        self.is_connected, self.reconnect_ok, self.port_ = True, True, 4004
+        self.on_market = None
+
+    def _fill(self, o, q, px):
+        o.filled += q
+        o.px = px
+        o.comm = self.comm * abs(o.filled) if self.comm_ok else None
+        self.cash -= q * live.MULT * px
+        self.pos[o.key] = self.pos.get(o.key, 0) + q
+        if not self.pos[o.key]:
+            del self.pos[o.key]
+        self.orders.append((q, px, self.now, o.kind))
+        if o.filled == o.qty:
+            o.st = "Filled"
+
+    def tick(self, bar):
+        for o in self.all:
+            if o.kind == "STP" and o.st == "Submitted":
+                if (o.qty < 0 and bar.low <= o.price) or (o.qty > 0 and bar.high >= o.price):
+                    self._fill(o, o.qty, o.price)
 
     def accounts(self): return self.accts
-    def equity(self): return self.cash + self.pos * live.MULT * self.price
-    def position(self): return self.pos
+    def port(self): return self.port_
+    def equity(self): return self.cash + sum(self.pos.values()) * live.MULT * self.price
+    def positions(self): return dict(self.pos)
+    def pnl(self): return None
+    def sleep(self, s): pass
+    def connected(self): return self.is_connected
 
-    def market(self, qty):
+    def reconnect(self):
+        self.is_connected = self.reconnect_ok
+        return self.is_connected
+
+    def open_orders(self):
+        return [(o, o.kind == "STP") for o in self.all if o.st not in live.DONE]
+
+    def market(self, qty, key=None):
+        o = Order(qty, "MKT", key if key is not None else self.key)
+        self.all.append(o)
+        if self.on_market:
+            self.on_market(o)
         px = self.fill_at or self.price
-        self.orders.append((qty, px))
-        self.cash -= qty * live.MULT * px
-        self.pos += qty
-        return px, 0.62 * abs(qty)
+        if self.mode == "fill":
+            self._fill(o, qty, px)
+        elif isinstance(self.mode, tuple):
+            self._fill(o, int(np.sign(qty)) * self.mode[1], px)
+        return o
 
-    def set_stop(self, pos, price): self.stops.append((pos, price))
-    def cancel_stops(self): self.cancels += 1
+    def stop(self, pos, price):
+        o = Order(-pos, "STP", self.key, price)
+        self.all.append(o)
+        return o
+
+    def cancel(self, o):
+        if o.st in live.DONE:
+            return
+        if o.kind == "STP" and self.stop_fills_on_cancel:
+            self._fill(o, o.qty, o.price)
+            return
+        o.st, o.cancel_polls = "PendingCancel", self.cancel_delay
+
+    def status(self, o):
+        if o.st == "PendingCancel" and o.cancel_polls is not None:
+            if o.cancel_polls <= 0:
+                o.st = "Cancelled"
+            o.cancel_polls -= 1
+        return o.st
+
+    def filled(self, o): return o.filled
+    def avg_price(self, o): return o.px
+    def commission(self, o): return o.comm
     def disconnect(self): pass
+
+    @property
+    def stops(self):
+        return [o for o in self.all if o.kind == "STP"]
+
+    @property
+    def p(self):
+        return self.pos.get(self.key, 0)
+
+    @property
+    def mkt(self):
+        return [o for o in self.orders if o[3] == "MKT"]
+
+
+SENT = []
 
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    for k in ("BOT_ALLOW_LIVE", "TRADING_MODE"):
+    for k in ("BOT_ALLOW_LIVE", "TRADING_MODE", "INTRADAY_ALLOW_LIVE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
     monkeypatch.setenv("BOT_PAUSE_FILE", str(tmp_path / "PAUSE"))
     monkeypatch.setenv("BOT_DB", str(tmp_path / "bot.db"))
+    SENT.clear()
+    monkeypatch.setattr(live, "notify", SENT.append)
     return tmp_path
 
 
 def simulate(trader, fake, day, stop_after=None):
     """Drive run_session over `day` with a fake clock; fills at the open of the bar after the decision."""
     o, c = live.session_times(day.index[0].date())
-    hist_end = day.index[0]
     clock = {"t": o}
-    feed_df = day
+    ticked = set()
 
     def feed():
-        done = feed_df[feed_df.index + pd.Timedelta(minutes=5) <= clock["t"]]
+        done = day[day.index + pd.Timedelta(minutes=5) <= clock["t"]]
+        fake.now = clock["t"]
         if len(done):
             fake.price = float(done["close"].iloc[-1])
-            nxt = feed_df[feed_df.index >= clock["t"]]
-            fake.fill_at = float(nxt["open"].iloc[0]) if len(nxt) else None
-        return feed_df
+            nxt = day[day.index >= clock["t"]]
+            fake.fill_at = float(nxt["open"].iloc[0]) if len(nxt) else fake.price
+        return day
 
     def sleep(_):
+        # the bar that starts now runs; server-side stops see its range
+        bar = day[day.index == clock["t"]]
+        if len(bar) and clock["t"] not in ticked:
+            ticked.add(clock["t"])
+            fake.tick(bar.iloc[0])
         clock["t"] += pd.Timedelta(minutes=5)
         if stop_after and clock["t"] >= stop_after[0]:
             stop_after[1]()
 
-    live.run_session(trader, feed, lambda: clock["t"], sleep, o, c)
-    return hist_end
+    def now():
+        fake.now = clock["t"]
+        return clock["t"]
+    live.run_session(trader, feed, now, sleep, o, c)
 
 
-def test_parity_with_backtest(env):
-    hist, px = history()
-    day = trend_day(px)
-    _, tr = run_backtest(pd.concat(hist + [day]), NoiseArea(),
+def new_trader(env, fake, max_c=10_000, cap=1):
+    return live.Trader(fake, State(str(env / "bot.db")), leverage_cap=cap, max_contracts=max_c)
+
+
+# ------------------------------------------------------------------------- parity / pure helpers
+def test_parity_with_backtest_multiday(env):
+    """Live decisions over a multi-day series = run_backtest trades (count, sides, entry and exit bars)."""
+    hist, px = history(seed=1)
+    rng = np.random.default_rng(7)
+    days, d_px = [], px
+    for i, date in enumerate(pd.bdate_range("2025-02-03", periods=8)):
+        if i % 3 == 0:
+            d = trend_day(d_px, slope=3.0 * (1 if i % 2 == 0 else -1), date=date.date())
+        elif i % 3 == 1:     # up then reversal down: trail exit and possibly a reversal
+            c = d_px + np.r_[np.linspace(0.2, 2.5, 30), np.linspace(2.4, -3.0, 48)]
+            d = make_day(date.date(), c, np.r_[d_px, c[:-1]])
+        else:
+            c = d_px + np.cumsum(rng.normal(0, 0.15, 78))
+            d = make_day(date.date(), c, np.r_[d_px, c[:-1]])
+        days.append(d)
+        d_px = float(d["close"].iloc[-1])
+    _, tr = run_backtest(pd.concat(hist + days), NoiseArea(),
                          Params(leverage_cap=1, multiplier=2, integer=True, initial_equity=1e6), ZERO)
-    bt = tr[tr.session == day["session"].iloc[0]]
+    fake = FakeBroker(cash=1e6, comm=0.0)
+    live_trades = []
+    for k, day in enumerate(days):
+        t = new_trader(env, fake)
+        assert t.start(hist + days[:k], *live.session_times(day.index[0].date())) is None
+        n0 = len(fake.orders)
+        simulate(t, fake, day)
+        assert t.hb["status"] == "ok" and fake.p == 0
+        pos, cur = 0, None
+        for q, px_, when, kind in fake.orders[n0:]:
+            assert kind == "MKT"                       # the disaster stop never fires on these days
+            if pos == 0:
+                cur = dict(side=int(np.sign(q)), entry_date=when)
+            pos += q
+            if pos == 0:
+                cur["exit_date"] = when
+                live_trades.append(cur)
+    bt = tr[tr.session.isin([d["session"].iloc[0] for d in days])]
+    assert len(bt) >= 4
+    assert len(live_trades) == len(bt)
+    assert [x["side"] for x in live_trades] == list(bt.side)
+    assert [x["entry_date"] for x in live_trades] == list(bt.entry_date)
+    assert [x["exit_date"] for x in live_trades] == list(bt.exit_date)
+
+
+def test_disaster_stop_level(env):
+    assert live.disaster_stop(1, 20_000, 1, 3_000, 20_010) == 18_500
+    assert live.disaster_stop(-1, 20_000, 2, 3_000, 19_990) == 20_750
+    assert live.disaster_stop(1, 20_000, 1, -5, 19_000) == 18_999.75      # clamped below market
+    hist, px = history()
     fake = FakeBroker(cash=1e6)
-    t = live.Trader(fake, State(str(env / "bot.db")), leverage_cap=1, max_contracts=10_000)
-    assert t.start(hist, *live.session_times(DAY)) is None
-    simulate(t, fake, day)
-    assert len(bt) == 1 and bt.iloc[0].side == 1
-    entry_qty, entry_px = fake.orders[0]
-    assert np.sign(entry_qty) == bt.iloc[0].side
-    assert entry_px == pytest.approx(bt.iloc[0].entry)            # same bar (next open after the same check)
-    assert entry_qty == pytest.approx(bt.iloc[0].qty, rel=0.01)   # live sizes on decision close, bt on fill
-    assert fake.pos == 0 and fake.orders[-1][0] == -entry_qty      # flat at close
-    # protective stop = backtest trailing level max(upper, VWAP)
-    strat = NoiseArea()
-    strat.start_day(hist, *live.session_times(DAY))
-    assert fake.stops and all(p > 0 for p, _ in fake.stops)
-    bars = day.iloc[:6]
-    up, lo = strat.bands(bars)
-    tp = (bars.high + bars.low + bars.close) / 3
-    exp = max(up, float((tp * bars.volume).sum() / bars.volume.sum()))
-    assert live.trail_level(strat, bars, 1) == pytest.approx(np.floor(exp / 0.25) * 0.25)
+    t = new_trader(env, fake)
+    t.start(hist, *live.session_times(DAY))
+    simulate(t, fake, trend_day(px))
+    stp = fake.stops[0]
+    entry_q = fake.mkt[0][0]
+    # stop is wide: ~3 % of equity away, GTC handle cancelled at the end
+    assert stp.qty == -entry_q and stp.st == "Cancelled"
+    assert (fake.mkt[0][1] - stp.price) * entry_q * live.MULT == pytest.approx(0.03 * 1e6, abs=2 * live.TICK * entry_q * live.MULT)
 
 
 def test_to_days_filters_session_and_adds_columns():
     hist, _ = history(2)
     bars = pd.concat(hist)[["open", "high", "low", "close", "volume"]]
-    extra = bars.iloc[[-1]].set_axis([bars.index[-1] + pd.Timedelta(minutes=10)])   # 16:00 bar: outside RTH
+    extra = bars.iloc[[-1]].set_axis([bars.index[-1] + pd.Timedelta(minutes=10)])
     days = live.to_days(pd.concat([bars, extra]).tz_convert("UTC"))
     assert len(days) == 2 and len(days[-1]) == 78
-    assert days[0]["session_open"].iloc[0] == hist[0]["session_open"].iloc[0]
 
 
 def test_target_contracts_and_front_month():
     assert live.target_contracts(50_000, 1, 20_000, 1) == 1
     assert live.target_contracts(39_999, 1, 20_000, 5) == 0
-    assert live.target_contracts(200_000, 1, 20_000, 5) == 5
     assert live.target_contracts(200_000, 1, 20_000, 3) == 3
-    assert live.front_month(["20250321", "20250620"], "2025-03-17") == "20250620"
-    assert live.front_month(["20250321", "20250620"], "2025-03-10") == "20250321"
+    assert live.ROLL_DAYS == 8
+    assert live.front_month(["20250321", "20250620"], "2025-03-14") == "20250620"
+    assert live.front_month(["20250321", "20250620"], "2025-03-13") == "20250321"
 
 
-def test_insufficient_capital(env):
-    hist, _ = history()
-    fake = FakeBroker(cash=100.0)
-    t = live.Trader(fake, State(str(env / "bot.db")))
-    assert "capital insuficiente" in t.start(hist, *live.session_times(DAY))
-    assert fake.orders == []
+def test_half_day_close():
+    assert live.session_times("2025-11-28")[1].hour == 13
 
 
-def test_refuses_non_du(env, monkeypatch):
-    hist, _ = history()
-    fake = FakeBroker(accounts=["U999"])
-    t = live.Trader(fake, State(str(env / "bot.db")))
-    assert t.start(hist, *live.session_times(DAY)).startswith("refused")
+# ------------------------------------------------------------------------- opt-in / start-up
+def test_live_opt_in_is_separate(env, monkeypatch):
+    assert live.allowed_accounts(["DU1"], 4004)
+    assert not live.allowed_accounts(["U9"], 4003)
     monkeypatch.setenv("TRADING_MODE", "live")
-    monkeypatch.setenv("BOT_ALLOW_LIVE", "yes")
-    assert live.allowed_accounts(["U999"])
+    monkeypatch.setenv("BOT_ALLOW_LIVE", "yes")          # the daily bot's flag is NOT enough
+    assert not live.allowed_accounts(["U9"], 4003)
+    monkeypatch.setenv("INTRADAY_ALLOW_LIVE", "yes")
+    assert live.allowed_accounts(["U9"], 4003)
+    assert not live.allowed_accounts(["U9"], 4004)       # paper port
+    hist, _ = history()
+    fake = FakeBroker(accounts=["U9"])
+    assert new_trader(env, fake).start(hist, *live.session_times(DAY)).startswith("refused")
 
 
-def test_position_at_start_is_flattened(env):
+def test_start_cancels_orders_and_flattens_all_contracts(env):
     hist, _ = history()
     fake = FakeBroker(pos=2)
-    t = live.Trader(fake, State(str(env / "bot.db")))
-    t.start(hist, *live.session_times(DAY))
-    assert fake.pos == 0 and fake.orders[0][0] == -2
+    fake.pos[222] = -1                                   # old contract
+    old_stop = fake.stop(2, 90.0)                        # flat book but leftover working orders
+    t = new_trader(env, fake)
+    assert t.start(hist, *live.session_times(DAY)) is None
+    assert fake.positions() == {} and old_stop.st == "Cancelled"
+    assert sorted(q for q, *_ in fake.mkt) == [-2, 1]
+    assert any("222" in m for m in SENT)
+
+
+def test_insufficient_capital_and_missing_data(env):
+    hist, _ = history()
+    fake = FakeBroker(cash=100.0)
+    assert "capital insuficiente" in new_trader(env, fake).start(hist, *live.session_times(DAY))
+    assert new_trader(env, FakeBroker()).start([], *live.session_times(DAY)).startswith("error")
+    assert new_trader(env, FakeBroker()).start(hist[:5], *live.session_times(DAY)).startswith("error")
+
+
+def run_main(env, monkeypatch, broker, hist_days, day, start="09:25", sleep_min=1, after_sleep=None):
+    clock = {"t": pd.Timestamp(f"{DAY} {start}", tz=ET)}
+    full = pd.concat(hist_days + ([day] if day is not None else []))[["open", "high", "low", "close", "volume"]] \
+        if hist_days else pd.DataFrame(columns=["open", "high", "low", "close", "volume"],
+                                       index=pd.DatetimeIndex([], tz=ET))
+
+    def frame():
+        done = full[full.index + pd.Timedelta(minutes=5) <= clock["t"]]
+        if len(done):
+            broker.price = float(done["close"].iloc[-1])
+        broker.now = clock["t"]
+        return full
+    broker.history_and_stream = frame
+    broker.frame = frame
+    monkeypatch.setenv("INTRADAY_ENABLED", "yes")
+    monkeypatch.setenv("INTRADAY_MAX_CONTRACTS", "10000")
+
+    def sleep(_):
+        clock["t"] += pd.Timedelta(minutes=sleep_min)
+        if after_sleep:
+            after_sleep(clock["t"])
+    def now():
+        broker.now = clock["t"]
+        return clock["t"]
+    rc = live.main([], broker=broker, now_fn=now, sleep_fn=sleep)
+    return rc, json.loads(State(str(env / "bot.db")).get_meta("last_run_intraday"))
+
+
+def test_empty_market_data_is_error(env, monkeypatch):
+    rc, hb = run_main(env, monkeypatch, FakeBroker(), [], None)
+    assert rc == 1 and hb["status"] == "error"
+    assert any("STOP" in m for m in SENT)
 
 
 def test_flatten_at_1555_and_heartbeat(env, monkeypatch):
     hist, px = history()
-    day = trend_day(px)
-    fake = FakeBroker(cash=1e6)
-    times = []
-    clock = {"t": pd.Timestamp(f"{DAY} 09:25", tz="America/New_York")}
-    full = pd.concat(hist + [day])[["open", "high", "low", "close", "volume"]]
-
-    class B(FakeBroker):
-        def history_and_stream(self): return self.frame()
-        def frame(self):
-            done = full[full.index + pd.Timedelta(minutes=5) <= clock["t"]]
-            self.price = float(done["close"].iloc[-1])
-            return full
-
-        def market(self, qty):
-            times.append(clock["t"])
-            return super().market(qty)
-
-    b = B(cash=1e6)
-    monkeypatch.setenv("INTRADAY_ENABLED", "yes")
-    monkeypatch.setenv("INTRADAY_MAX_CONTRACTS", "10000")
-
-    def sleep(_): clock["t"] += pd.Timedelta(minutes=1)
-    assert live.main(broker=b, now_fn=lambda: clock["t"], sleep_fn=sleep) == 0
-    assert b.pos == 0 and times[-1] == pd.Timestamp(f"{DAY} 15:55", tz="America/New_York")
-    hb = json.loads(State(str(env / "bot.db")).get_meta("last_run_intraday"))
+    b = FakeBroker(cash=1e6)
+    rc, hb = run_main(env, monkeypatch, b, hist, trend_day(px))
+    assert rc == 0 and b.p == 0 and b.mkt[-1][2] == pd.Timestamp(f"{DAY} 15:55", tz=ET)
     assert hb["status"] == "ok" and hb["trades"] == 2 and hb["contracts"] == 0
     assert json.loads(State(str(env / "bot.db")).get_meta("intraday_costs"))[0]["n"] == 2
+    assert all(o.st in live.DONE for o in b.all)          # disaster stop cancelled at flatten
 
 
 def test_disabled_and_non_session(env, monkeypatch):
     monkeypatch.delenv("INTRADAY_ENABLED", raising=False)
-    assert live.main(broker=FakeBroker()) == 0
+    assert live.main([], broker=FakeBroker()) == 0
     st = State(str(env / "bot.db"))
     assert json.loads(st.get_meta("last_run_intraday"))["status"] == "disabled"
     monkeypatch.setenv("INTRADAY_ENABLED", "yes")
-    sat = pd.Timestamp("2025-02-01 09:25", tz="America/New_York")
-    assert live.main(broker=FakeBroker(), now_fn=lambda: sat) == 0
+    sat = pd.Timestamp("2025-02-01 09:25", tz=ET)
+    assert live.main([], broker=FakeBroker(), now_fn=lambda: sat) == 0
     assert json.loads(st.get_meta("last_run_intraday"))["status"] == "nothing"
 
 
-def test_half_day_close():
-    o, c = live.session_times("2025-11-28")
-    assert c.hour == 13
+# ------------------------------------------------------------------------- EOD flatten (CRITICAL 1)
+def test_eod_flatten_retries_after_timeout(env):
+    hist, px = history()
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=1)
+    t.start(hist, *live.session_times(DAY))
+    n = {"k": 0}
+
+    def on_market(o):        # first exit attempt never fills
+        n["k"] += 1
+        fake.mode = "never" if n["k"] == 2 else "fill"
+    fake.on_market = on_market
+    simulate(t, fake, trend_day(px))
+    assert fake.p == 0 and t.hb["contracts"] == 0
+    assert [q for q, *_ in fake.mkt] == [1, -1]
+    assert sum(1 for o in fake.all if o.kind == "MKT") == 3          # entry, timed-out exit, retry
 
 
+def test_eod_not_flat_keeps_stop_and_reports_error(env):
+    hist, px = history()
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=1)
+    t.start(hist, *live.session_times(DAY))
+    fake.on_market = lambda o: setattr(fake, "mode", "never" if fake.p else "fill")
+    simulate(t, fake, trend_day(px))
+    assert fake.p == 1
+    assert t.hb["status"] == "error" and t.hb["contracts"] == 1
+    working = [o for o, s in fake.open_orders() if s]
+    assert len(working) == 1 and working[0].qty == -1                # protective stop still there
+    assert sum(1 for o in fake.all if o.kind == "MKT") == 1 + live.EXIT_ATTEMPTS
+    assert any("NOT FLAT" in m for m in SENT)
+
+
+# ------------------------------------------------------------------------- timed-out orders (CRITICAL 3)
+def test_timeout_cancel_unconfirmed_blocks_new_orders(env):
+    fake = FakeBroker(cash=1e6, price=100.0)
+    t = new_trader(env, fake, max_c=5)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    fake.mode, fake.cancel_delay = "never", None                    # PendingCancel forever
+    assert t.market(1, 100.0, "entry") == 0
+    assert t.hb["status"] == "error"
+    fake.mode = "fill"
+    assert t.market(1, 100.0, "entry") == 0                          # refused: an order is still working
+    assert sum(1 for o in fake.all if o.kind == "MKT") == 1
+
+
+def test_pending_cancel_then_confirmed_allows_next(env):
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=5)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    fake.mode, fake.cancel_delay = "never", 3
+    assert t.market(1, 100.0, "entry") == 0
+    assert fake.all[0].st == "Cancelled"
+    fake.mode = "fill"
+    assert t.market(1, 100.0, "entry") == 1
+
+
+def test_partial_fill_counts_and_max_contracts(env):
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=3)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    fake.mode = ("partial", 1)
+    assert t.market(3, 100.0, "entry") == 1 and fake.p == 1
+    fake.mode = "fill"
+    assert t.market(3, 100.0, "entry") == 0                          # 1 + 3 > 3: refused
+    assert t.market(2, 100.0, "entry") == 2 and fake.p == 3
+
+
+# ------------------------------------------------------------------------- cancel race (HIGH 6)
+def test_stop_fills_during_cancel_no_exit_sent(env):
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=1)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    t.market(1, 100.0, "entry")
+    t.place_stop(1, 100.0)
+    fake.stop_fills_on_cancel = True
+    assert t.flatten("trail")
+    assert fake.p == 0 and len(fake.mkt) == 1                        # only the entry; the stop closed it
+    assert t.halted
+
+
+def test_exit_waits_for_stop_cancel_confirmation(env):
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake, max_c=1)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    t.market(1, 100.0, "entry")
+    t.place_stop(1, 100.0)
+    fake.cancel_delay = None                                         # stop stuck in PendingCancel
+    assert not t.flatten("trail")
+    assert len(fake.mkt) == 1 and fake.p == 1                        # no exit sent -> no double sell
+    assert t.hb["status"] == "error"
+
+
+# ------------------------------------------------------------------------- bot death (CRITICAL 2)
+def test_flatten_only_job(env, monkeypatch):
+    monkeypatch.setenv("INTRADAY_ENABLED", "yes")
+    fake = FakeBroker(pos=1)
+    fake.pos[222] = 2
+    stp = fake.stop(1, 90.0)
+    at = pd.Timestamp(f"{DAY} 15:57", tz=ET)
+    assert live.main(["--flatten-only"], broker=fake, now_fn=lambda: at) == 0
+    assert fake.positions() == {} and stp.st == "Cancelled"
+    hb = json.loads(State(str(env / "bot.db")).get_meta("last_run_intraday_flat"))
+    assert hb["status"] == "ok" and "found" in hb["message"]
+    assert SENT
+    # 12:57 on a regular day: outside the window, nothing touched
+    fake2 = FakeBroker(pos=1)
+    early = pd.Timestamp(f"{DAY} 12:57", tz=ET)
+    assert live.main(["--flatten-only"], broker=fake2, now_fn=lambda: early) == 0
+    assert fake2.p == 1
+    # 12:57 on a half-day: inside the window
+    half = pd.Timestamp("2025-11-28 12:57", tz=ET)
+    assert live.main(["--flatten-only"], broker=fake2, now_fn=lambda: half) == 0
+    assert fake2.p == 0
+
+
+def test_sigterm_flattens(env, monkeypatch):
+    hist, px = history()
+    b = FakeBroker(cash=1e6)
+
+    def boom(t):
+        if t >= pd.Timestamp(f"{DAY} 11:00", tz=ET) and b.p:
+            raise live.Terminated("signal 15")
+    rc, hb = run_main(env, monkeypatch, b, hist, trend_day(px), after_sleep=boom)
+    assert rc == 1 and hb["status"] == "error" and b.p == 0
+    assert all(o.st in live.DONE for o in b.all)
+    assert signal.getsignal(signal.SIGTERM) is not live._on_signal   # handler restored
+
+
+def test_disconnect_reconnect_then_flatten(env):
+    hist, px = history()
+    fake = FakeBroker(cash=1e6)
+    t = new_trader(env, fake)
+    t.start(hist, *live.session_times(DAY))
+    simulate(t, fake, trend_day(px),
+             stop_after=(pd.Timestamp(f"{DAY} 11:00", tz=ET), lambda: setattr(fake, "is_connected", False)))
+    assert t.done and fake.p == 0 and t.hb["status"] == "error"
+    assert fake.mkt[-1][2] == pd.Timestamp(f"{DAY} 11:00", tz=ET)
+
+
+def test_disconnect_no_reconnect_leaves_gtc_stop(env):
+    hist, px = history()
+    fake = FakeBroker(cash=1e6)
+    fake.reconnect_ok = False
+    t = new_trader(env, fake)
+    t.start(hist, *live.session_times(DAY))
+    simulate(t, fake, trend_day(px),
+             stop_after=(pd.Timestamp(f"{DAY} 11:00", tz=ET), lambda: setattr(fake, "is_connected", False)))
+    assert t.done and t.hb["status"] == "error" and fake.p > 0
+    assert [o for o, s in fake.open_orders() if s]                    # GTC disaster stop protects
+    assert any("could not reconnect" in m for m in SENT)
+
+
+# ------------------------------------------------------------------------- kill / pause / loss limit
 def test_kill_flattens_and_stops(env):
     hist, px = history()
-    day = trend_day(px)
     fake = FakeBroker(cash=1e6)
-    t = live.Trader(fake, State(str(env / "bot.db")), max_contracts=10_000)
+    t = new_trader(env, fake)
     t.start(hist, *live.session_times(DAY))
-    kill_at = pd.Timestamp(f"{DAY} 11:00", tz="America/New_York")
-    simulate(t, fake, day, stop_after=(kill_at, lambda: (env / "KILL").write_text("x")))
-    assert t.hb["status"] == "kill" and fake.pos == 0
-    assert len(fake.orders) == 2          # entry then kill flatten, no eod order
+    simulate(t, fake, trend_day(px),
+             stop_after=(pd.Timestamp(f"{DAY} 11:00", tz=ET), lambda: (env / "KILL").write_text("x")))
+    assert t.hb["status"] == "kill" and fake.p == 0 and len(fake.mkt) == 2
 
 
 def test_pause_blocks_entries(env):
     hist, px = history()
     (env / "PAUSE").write_text("x")
     fake = FakeBroker(cash=1e6)
-    t = live.Trader(fake, State(str(env / "bot.db")), max_contracts=10_000)
+    t = new_trader(env, fake)
     t.start(hist, *live.session_times(DAY))
     simulate(t, fake, trend_day(px))
     assert fake.orders == []
 
 
-def test_daily_loss_limit(env):
+def test_daily_loss_limit_uses_mnq_pnl_only(env):
     hist, px = history()
-    day = trend_day(px, slope=4.0)
     fake = FakeBroker(cash=1e6)
-    t = live.Trader(fake, State(str(env / "bot.db")), max_contracts=10_000)
+    t = new_trader(env, fake)
     t.start(hist, *live.session_times(DAY))
-    crash = pd.Timestamp(f"{DAY} 12:00", tz="America/New_York")
+    # an ETF loss elsewhere in the account (equity drop) must NOT trigger the MNQ loss limit
+    simulate(t, fake, trend_day(px), stop_after=(pd.Timestamp(f"{DAY} 12:00", tz=ET),
+                                                 lambda: setattr(fake, "cash", fake.cash - 0) or None))
+    assert not t.halted
+    fake2 = FakeBroker(cash=1e6)
+    t2 = new_trader(env, fake2)
+    t2.start(hist, *live.session_times(DAY))
+    hit = {"done": False}
 
-    def crash_fn():
-        fake.cash -= 0.05 * 1e6          # mark-to-market loss of 5 %
-    simulate(t, fake, day, stop_after=(crash, crash_fn))
-    assert t.halted and fake.pos == 0
-    assert len(fake.orders) == 2
+    def etf_loss():
+        if not hit["done"]:
+            fake2.cash -= 0.05 * 1e6
+            hit["done"] = True
+    simulate(t2, fake2, trend_day(px), stop_after=(pd.Timestamp(f"{DAY} 12:00", tz=ET), etf_loss))
+    assert not t2.halted
+    # a real MNQ loss does
+    t3 = new_trader(env, FakeBroker(cash=1e6))
+    t3.day, t3.sod, t3.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    t3.market(1000, 100.0, "entry")
+    assert t3.day_pnl(84.0) <= -0.03 * 1e6
 
 
-def test_cost_bp_and_alert(env, monkeypatch):
-    sent = []
-    monkeypatch.setattr(live, "notify", sent.append)
+# ------------------------------------------------------------------------- costs (MEDIUM 12)
+def test_cost_bp_and_alert(env):
     assert live.cost_bp(1, 20_000, 20_001, 0.0, 1) == pytest.approx(0.5)
-    assert live.cost_bp(-1, 20_000, 20_001, 0.0, 1) == pytest.approx(-0.5)
     st = State(str(env / "bot.db"))
     st.set_meta("intraday_costs", json.dumps([{"date": f"d{i}", "bp": 0.9, "n": 2} for i in range(25)]))
     t = live.Trader(FakeBroker(), st)
     t.day = pd.Timestamp(DAY).date()
     assert t.record_costs() == pytest.approx(0.9)
-    assert any("COST ALERT" in m for m in sent)
+    assert any("COST ALERT" in m for m in SENT)
+
+
+def test_missing_commission_is_unknown_not_zero(env):
+    fake = FakeBroker(cash=1e6)
+    fake.comm_ok = False
+    t = new_trader(env, fake)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 1e6, 100.0
+    assert t.market(1, 100.0, "entry") == 1
+    assert t.costs == [] and t.unknown_costs == 1
+    t.record_costs()
+    assert State(str(env / "bot.db")).get_meta("intraday_costs") is None

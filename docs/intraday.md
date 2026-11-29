@@ -56,22 +56,35 @@ Estándares mínimos antes de creer en un resultado:
 Tasas base (`docs/research_intraday.md`, sin verificar): <1 % de day traders minoristas gana de forma consistente; 74–89 % de cuentas CFD pierden. Resultados publicados (momentum intradía, ORB 5 min, zona de ruido) se debilitan fuera de su periodo y con costes. Lo esperable a priori es que la estrategia **no** supere estos filtros.
 
 ## 7. Paper trading (MNQ, IBKR)
-Runner: `bot/intraday/live.py` (servicio `intraday` en `docker-compose.yml`, horario en `deploy/crontab.intraday`: 09:25 ET cada día laborable; se salta días sin sesión NYSE y respeta medias jornadas, cierre 13:00 → plano a las 12:55). Usa **la misma clase `NoiseArea` del backtest** (bandas, σ de 14 días, chequeos :00/:30 desde las 10:00, salida trailing banda/VWAP, reversión, límite diario −3 %), solo sobre barras de 5 min completas.
+Runner: `bot/intraday/live.py` (servicio `intraday` en `docker-compose.yml`, horario en `deploy/crontab.intraday`: 09:25 ET cada día laborable; se salta días sin sesión NYSE y respeta medias jornadas, cierre 13:00 → plano a las 12:55). Usa **la misma clase `NoiseArea` del backtest** y las salidas de la estrategia son **solo en los chequeos** (cierre de barra, orden en la apertura siguiente), igual que el backtest; `test_parity_with_backtest_multiday` comprueba que en una serie de varios días live y `run_backtest` producen los mismos trades (número, lado, barra de entrada y salida).
 
 **Requisitos**
 - Cuenta paper de IBKR (prefijo `DU`) con permisos de futuros y **suscripción de datos en tiempo real CME** (MNQ) activa también para la cuenta paper.
-- Capital ≥ ~50 000 $ para 1 contrato a 1× (MNQ ≈ 2 $ × índice; con el índice en 21 000 → ~42 000 $ nocionales). Si no llega: heartbeat `capital insuficiente` y no opera.
-- Contrato: `Future('MNQ','CME')`, vencimiento más próximo con ≥5 días naturales restantes (se rueda al siguiente trimestral 5 días antes del vencimiento; como nunca hay posición overnight, rodar es solo cambiar de contrato).
+- Capital ≥ ~50 000 $ para 1 contrato a 1×. Si no llega: heartbeat `capital insuficiente` y no opera.
+- Contrato: `Future('MNQ','CME')`, vencimiento más próximo con ≥8 días naturales restantes (`ROLL_DAYS = 8`).
+- En IB Gateway, "Master API client ID" = `IB_CLIENT_ID_INTRADAY_FLAT` (3) para que el job de cierre pueda cancelar órdenes del runner (client id 2).
 
-**Cómo activarlo**: `INTRADAY_ENABLED=yes` en `/etc/trading-bot/app.env` y `sudo systemctl restart trading-bot`. Otras variables: `INTRADAY_LEVERAGE` (1), `INTRADAY_MAX_CONTRACTS` (1), `INTRADAY_SYMBOL` (MNQ, único soportado), `IB_CLIENT_ID_INTRADAY` (2, distinto del bot diario). Cuentas no `DU` se rechazan salvo `TRADING_MODE=live` + `BOT_ALLOW_LIVE=yes`.
+**Cómo activarlo**: `INTRADAY_ENABLED=yes` en `/etc/trading-bot/app.env` y reiniciar el servicio **fuera de la sesión** (antes de 09:25 o después de 16:00 ET). Otras variables: `INTRADAY_LEVERAGE` (1), `INTRADAY_MAX_CONTRACTS` (1, se aplica a posición + órdenes en curso), `INTRADAY_SYMBOL` (MNQ), `IB_CLIENT_ID_INTRADAY` (2), `IB_CLIENT_ID_INTRADAY_FLAT` (3).
 
-**Qué hace**: al arrancar cancela/cierra cualquier posición MNQ heredada (y alerta); en cada chequeo envía orden a mercado por la diferencia de contratos (`floor(equity × leverage / (precio × 2))`, tope `INTRADAY_MAX_CONTRACTS`) y coloca/modifica un **STP en el servidor** al nivel trailing (protege si se cae la conexión; puede ejecutarse entre chequeos, algo que el backtest no modela). 15:55 ET: cierre a mercado y cancelación de stops. `KILL` → cierra y sale; `PAUSE` → no abre nuevas posiciones pero gestiona las abiertas.
+**Opt-in live separado**: cuentas no `DU` se rechazan salvo `TRADING_MODE=live` + `INTRADAY_ALLOW_LIVE=yes` + puerto live (4001/4003/7496). Es independiente de `BOT_ALLOW_LIVE` del bot diario.
 
-**Monitorización**: `meta.last_run_intraday` (JSON `{ts,date,status,trades,pnl,contracts,message}`), tablas `orders`/`decisions` (ticker `MNQ`), Telegram en entradas/salidas/cierres/errores. Coste: por cada ejecución se compara el precio esperado (cierre de la barra de decisión ≈ apertura de la siguiente) con el de ejecución; coste all-in por lado (deslizamiento + comisión, bp) en `meta.intraday_costs`, con alerta si la media de 20 sesiones supera 0,6 bp/lado.
+**Qué hace**
+- Al arrancar: cancela **todas** las órdenes MNQ en curso (reqAllOpenOrders, cualquier cliente) y cierra posiciones MNQ en cualquier contrato (alerta). Sin datos de mercado o con historia incompleta → estado `error` + alerta.
+- En cada chequeo envía orden a mercado por la diferencia de contratos. Nunca envía una orden nueva mientras haya otra orden MNQ (no stop) viva. Si no se ejecuta en 60 s se cancela y se espera la confirmación (`PendingCancel` no cuenta como cancelada).
+- **Stop de catástrofe** (no el trailing): tras cada entrada, STP en el servidor, TIF **GTC**, al precio en el que la posición perdería el presupuesto diario restante (3 % del equity inicial + P&L MNQ del día), redondeado al tick y siempre al lado correcto del mercado. En un día normal no se toca; solo protege si el bot muere o se desconecta. Antes de cualquier salida se cancela y se espera la confirmación; se relee la posición (si el stop se ejecutó entretanto, no se manda la salida).
+- Salidas/cierre 15:55: hasta 3 intentos (cancelar lo no ejecutado, reenviar, releer posición). Si se ejecuta parcialmente o falla se vuelve a poner el stop para la posición restante; si tras 3 intentos no está plano: heartbeat `error` con la posición real + Telegram CRITICAL, y el stop queda puesto.
+- Límite diario −3 % calculado sobre el **P&L de MNQ** (ledger de ejecuciones propias; `reqPnLSingle` si es peor), no sobre NetLiquidation (que incluye los ETFs). El tamaño sí usa el equity de la cuenta.
+- Desconexión (errores 1100/1102, `disconnectedEvent`): reconecta con backoff (2…60 s), cierra y para el día (`error`). Si no reconecta, queda el stop GTC y el job de cierre. SIGTERM/SIGINT o excepción: cierra antes de salir.
+- **Job flatten-only** (`python -m bot.intraday.live --flatten-only`, cron 15:57 y 12:57 ET; solo actúa entre cierre−5 min y cierre+4 h de la sesión del día, así que 12:57 solo actúa en medias jornadas): con su propio client id cancela todas las órdenes MNQ y cierra cualquier posición MNQ, con alerta si encuentra algo. Heartbeat en `meta.last_run_intraday_flat`.
+- `KILL` → cierra y sale; `PAUSE` → no abre nuevas posiciones pero gestiona las abiertas.
+
+**Reinicios**: **nunca** `systemctl restart trading-bot` (ni `docker compose restart intraday`) durante la sesión: el SIGTERM cierra la posición y ese día no se vuelve a operar. Si hace falta, usar `KILL`/`PAUSE`, o reiniciar fuera de horario.
+
+**Monitorización**: `meta.last_run_intraday` (JSON `{ts,date,status,trades,pnl,contracts,message}`, `contracts` = posición real al terminar), tablas `orders`/`decisions` (ticker `MNQ`), Telegram en entradas/salidas/cierres/errores. Coste all-in por lado (deslizamiento vs cierre de la barra de decisión + comisión, bp) en `meta.intraday_costs`, alerta si la media de 20 sesiones supera 0,6 bp/lado. Se espera el `commissionReport` real (hasta 5 s); si no llega el coste se registra como desconocido y no entra en la media.
 
 **Condiciones del revisor**
 - Coste all-in ≤ 0,6 bp/lado (media 20 días); si se supera, la ventaja desaparece.
-- Órdenes ejecutadas en < 1 min tras el chequeo (si no, alerta `not filled in 60s`).
+- Órdenes ejecutadas en < 1 min tras el chequeo (si no, alerta y cancelación confirmada).
 - Solo 1× de apalancamiento.
 - Esperar años planos: es normal que la estrategia pase uno o dos años sin ganar.
 
