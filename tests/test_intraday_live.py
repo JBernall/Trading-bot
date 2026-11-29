@@ -51,6 +51,7 @@ class FakeBroker:
     PendingCancel (None = never confirmed). comm_ok=False -> no commission report. stop_fills_on_cancel -> the stop
     fills instead of cancelling. Stops trigger on bar ranges via tick(bar)."""
     key = 111
+    mult = live.MULT
 
     def __init__(self, cash=100_000.0, pos=0, accounts=("DU123",), price=100.0, comm=0.62):
         self.cash, self.price, self.accts, self.comm = cash, price, list(accounts), comm
@@ -64,7 +65,7 @@ class FakeBroker:
         o.filled += q
         o.px = px
         o.comm = self.comm * abs(o.filled) if self.comm_ok else None
-        self.cash -= q * live.MULT * px
+        self.cash -= q * self.mult * px
         self.pos[o.key] = self.pos.get(o.key, 0) + q
         if not self.pos[o.key]:
             del self.pos[o.key]
@@ -80,7 +81,7 @@ class FakeBroker:
 
     def accounts(self): return self.accts
     def port(self): return self.port_
-    def equity(self): return self.cash + sum(self.pos.values()) * live.MULT * self.price
+    def equity(self): return self.cash + sum(self.pos.values()) * self.mult * self.price
     def positions(self): return dict(self.pos)
     def pnl(self): return None
     def sleep(self, s): pass
@@ -148,8 +149,10 @@ SENT = []
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    for k in ("BOT_ALLOW_LIVE", "TRADING_MODE", "INTRADAY_ALLOW_LIVE"):
+    for k in ("BOT_ALLOW_LIVE", "TRADING_MODE", "INTRADAY_ALLOW_LIVE", "INTRADAY_LEVERAGE", "INTRADAY_MAX_COST_BP",
+              "INTRADAY_MAX_SHARES"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "MNQ")      # legacy tests drive the MNQ mode; CFD tests override
     monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
     monkeypatch.setenv("BOT_PAUSE_FILE", str(tmp_path / "PAUSE"))
     monkeypatch.setenv("BOT_DB", str(tmp_path / "bot.db"))
@@ -189,12 +192,23 @@ def simulate(trader, fake, day, stop_after=None):
     live.run_session(trader, feed, now, sleep, o, c)
 
 
-def new_trader(env, fake, max_c=10_000, cap=1):
-    return live.Trader(fake, State(str(env / "bot.db")), leverage_cap=cap, max_contracts=max_c)
+def new_trader(env, fake, max_c=10_000, cap=1, inst=live.MNQ_FUT):
+    return live.Trader(fake, State(str(env / "bot.db")), leverage_cap=cap, max_contracts=max_c, inst=inst)
+
+
+class FakeCFD(FakeBroker):
+    """Fake IB trading the QQQ CFD: $1 per point per share, commission max($1, $0.005/share) per order."""
+    key = 777
+    mult = 1.0
+
+    def _fill(self, o, q, px):
+        super()._fill(o, q, px)
+        o.comm = live.cfd_commission(o.filled) if self.comm_ok else None
 
 
 # ------------------------------------------------------------------------- parity / pure helpers
-def test_parity_with_backtest_multiday(env):
+@pytest.mark.parametrize("inst", [live.MNQ_FUT, live.QQQ_CFD], ids=["MNQ", "QQQ_CFD"])
+def test_parity_with_backtest_multiday(env, inst):
     """Live decisions over a multi-day series = run_backtest trades (count, sides, entry and exit bars)."""
     hist, px = history(seed=1)
     rng = np.random.default_rng(7)
@@ -211,11 +225,12 @@ def test_parity_with_backtest_multiday(env):
         days.append(d)
         d_px = float(d["close"].iloc[-1])
     _, tr = run_backtest(pd.concat(hist + days), NoiseArea(),
-                         Params(leverage_cap=1, multiplier=2, integer=True, initial_equity=1e6), ZERO)
-    fake = FakeBroker(cash=1e6, comm=0.0)
+                         Params(leverage_cap=1, multiplier=inst.mult, integer=True, initial_equity=1e6), ZERO)
+    fake = (FakeBroker if inst is live.MNQ_FUT else FakeCFD)(cash=1e6, comm=0.0)
+    fake.comm_ok = inst is live.MNQ_FUT                  # CFD: commission ledger would shift equity/sizing
     live_trades = []
     for k, day in enumerate(days):
-        t = new_trader(env, fake)
+        t = new_trader(env, fake, max_c=10**6, inst=inst)
         assert t.start(hist + days[:k], *live.session_times(day.index[0].date())) is None
         n0 = len(fake.orders)
         simulate(t, fake, day)
@@ -585,3 +600,147 @@ def test_missing_commission_is_unknown_not_zero(env):
     assert t.costs == [] and t.unknown_costs == 1
     t.record_costs()
     assert State(str(env / "bot.db")).get_meta("intraday_costs") is None
+
+
+# ------------------------------------------------------------------------- QQQ CFD mode ($5k account)
+def test_cfd_sizing_whole_shares():
+    m = live.QQQ_CFD.mult
+    assert live.target_contracts(5_000, 1, 500, 1000, m) == 10
+    assert live.target_contracts(5_000, 2, 500, 1000, m) == 20
+    assert live.target_contracts(5_000, 1, 501, 1000, m) == 9          # floor, whole shares
+    assert live.target_contracts(400, 1, 500, 1000, m) == 0            # < 1 share -> skip
+    assert live.DEFAULT_INSTRUMENT == "QQQ_CFD"
+
+
+def test_cfd_leverage_cap_refused(env, monkeypatch):
+    assert live.check_leverage(live.QQQ_CFD, 5) is None
+    assert "hard cap" in live.check_leverage(live.QQQ_CFD, 5.5)
+    assert live.check_leverage(live.QQQ_CFD, 0) is not None
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "QQQ_CFD")
+    monkeypatch.setenv("INTRADAY_LEVERAGE", "6")
+    hist, _ = history()
+    b = FakeCFD(cash=5_000.0)
+    rc, hb = run_main(env, monkeypatch, b, hist, trend_day(100.0))
+    assert rc == 4 and "hard cap" in hb["message"] and not b.all
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "XYZ")
+    monkeypatch.setenv("INTRADAY_LEVERAGE", "1")
+    rc, hb = run_main(env, monkeypatch, FakeCFD(), hist, trend_day(100.0))
+    assert rc == 4 and "INTRADAY_INSTRUMENT" in hb["message"]
+
+
+def test_cfd_commission_minimum_and_cost_bp(env):
+    assert live.cfd_commission(10) == 1.0                # $0.05 -> $1 minimum
+    assert live.cfd_commission(200) == 1.0
+    assert live.cfd_commission(300) == pytest.approx(1.5)
+    # 20 shares @ $500 = $10k notional: $1 commission ~ 1 bp, plus 1 bp adverse slippage
+    assert live.cost_bp(1, 500.0, 500.05, 1.0, 20, live.QQQ_CFD.mult) == pytest.approx(2.0, abs=1e-3)
+    fake = FakeCFD(cash=5_000.0, price=500.0)
+    t = new_trader(env, fake, max_c=1000, cap=2, inst=live.QQQ_CFD)
+    t.day, t.sod, t.last_close = pd.Timestamp(DAY).date(), 5_000.0, 500.0
+    assert t.market(20, 500.0, "entry") == 20
+    assert t.costs == [pytest.approx(1.0)] and t.cash == pytest.approx(-20 * 500.0 - 1.0)
+    assert t.max_cost_bp == 1.5
+    t.st.set_meta("intraday_costs", json.dumps([{"date": f"d{i}", "bp": 1.2, "n": 2} for i in range(25)]))
+    SENT.clear()
+    t.record_costs()
+    assert not any("COST ALERT" in m for m in SENT)       # ~1.2 bp < 1.5 default for QQQ_CFD
+    t.max_cost_bp = 1.0
+    t.record_costs()
+    assert any("COST ALERT" in m for m in SENT)
+
+
+def test_cfd_disaster_stop_cent_ticks(env):
+    hist, px = history()
+    fake = FakeCFD(cash=5_000.0, price=px)
+    t = new_trader(env, fake, max_c=1000, inst=live.QQQ_CFD)
+    assert t.start(hist, *live.session_times(DAY)) is None
+    t.market(40, px, "entry")
+    t.place_stop(fake.p, px)
+    stp = fake.stops[-1]
+    assert stp.qty == -40 and round(stp.price, 2) == stp.price
+    assert (px - stp.price) * 40 == pytest.approx(0.03 * 5_000.0 - 1.0, abs=40 * 0.01 + 0.01)
+
+
+def test_cfd_main_session_and_flatten(env, monkeypatch):
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "QQQ_CFD")
+    hist, px = history()
+    b = FakeCFD(cash=5_000.0, price=px)
+    rc, hb = run_main(env, monkeypatch, b, hist, trend_day(px, slope=4.0), sleep_min=5)
+    assert rc == 0 and hb["status"] == "ok" and b.p == 0
+    assert b.mkt and all(abs(q) <= 5_000 // 94 for q, *_ in b.mkt)   # 5k / ~96 at 1x: whole shares, flat at close
+    assert all(o.key == FakeCFD.key for o in b.all)
+
+
+def test_flatten_only_cancels_cfd_orders(env, monkeypatch):
+    monkeypatch.setenv("INTRADAY_ENABLED", "yes")
+    monkeypatch.setenv("INTRADAY_INSTRUMENT", "QQQ_CFD")
+    fake = FakeCFD(pos=12)
+    stp = fake.stop(12, 90.0)
+    at = pd.Timestamp(f"{DAY} 15:57", tz=ET)
+    assert live.main(["--flatten-only"], broker=fake, now_fn=lambda: at) == 0
+    assert fake.positions() == {} and stp.st == "Cancelled"
+    hb = json.loads(State(str(env / "bot.db")).get_meta("last_run_intraday_flat"))
+    assert "QQQ_CFD" in hb["message"]
+
+
+# --- IB adapter with a fake ib_async: data from the Stock, orders to the CFD, filtering by CFD conId
+class _Ev:
+    def __iadd__(self, f):
+        return self
+
+
+class _C:
+    def __init__(self, secType, conId, symbol="QQQ"):
+        self.secType, self.symbol, self.conId, self.exchange = secType, symbol, conId, ""
+
+
+class FakeIB:
+    def __init__(self):
+        self.errorEvent, self.disconnectedEvent = _Ev(), _Ev()
+        self.hist_contract, self.placed, self.positions_, self.open_ = None, [], [], []
+
+    def qualifyContracts(self, c):
+        c.conId = {"CFD": 777, "STK": 320227571}[c.secType]
+        return [c]
+
+    def reqPnLSingle(self, *a): return None
+    def reqPositions(self): return self.positions_
+    def reqAllOpenOrders(self): return self.open_
+
+    def reqHistoricalData(self, c, *a, **k):
+        self.hist_contract = c
+        return []
+
+    def placeOrder(self, c, o):
+        self.placed.append((c, o))
+        return (c, o)
+
+
+class FakeBase:
+    def __init__(self, client_id=None):
+        self.ib = FakeIB()
+
+    def accounts(self): return ["DU1"]
+
+
+def test_adapter_cfd_data_from_stock_orders_to_cfd(monkeypatch):
+    from types import SimpleNamespace as NS
+    from bot.live import broker as bmod
+    monkeypatch.setattr(bmod, "IBBroker", FakeBase)
+    monkeypatch.setattr(bmod, "ib_port", lambda: 4004)
+    a = live.IBRunner(live.QQQ_CFD)
+    assert a.key == 777 and a.contract.secType == "CFD"
+    a.history_and_stream()
+    assert a.ib.hist_contract.secType == "STK" and a.ib.hist_contract.symbol == "QQQ"
+    a.market(10)
+    a.stop(10, 95.5)
+    assert [c.secType for c, _ in a.ib.placed] == ["CFD", "CFD"]
+    a.ib.positions_ = [NS(contract=_C("CFD", 777), position=10), NS(contract=_C("STK", 320227571), position=5),
+                       NS(contract=_C("CFD", 9), position=3)]
+    assert a.positions() == {777: 10}                     # only the traded CFD conId
+    order = lambda c, typ: NS(contract=c, order=NS(orderType=typ), orderStatus=NS(status="Submitted"))
+    a.ib.open_ = [order(_C("CFD", 777), "STP"), order(_C("STK", 320227571), "MKT")]
+    assert [s for _, s in a.open_orders()] == [True]
+    # the flatten-only job (front=False) still qualifies the CFD to filter by conId, but requests no data
+    f = live.IBRunner(live.QQQ_CFD, client_id=3, front=False)
+    assert f.key == 777 and f.data_contract is None
