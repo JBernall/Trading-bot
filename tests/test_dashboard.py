@@ -73,4 +73,4 @@ def test_positions_use_last_prices(tmp_path, monkeypatch):
     monkeypatch.setenv("BOT_RESULTS", str(tmp_path))
     at = run()
     pos = [d.value for d in at.dataframe if "ticker" in d.value.columns][0]
-    assert pos["P&L %"].iloc[0] == 10.0
+    assert abs(pos["P&L %"].iloc[0] - 10.0) < 1e-9
