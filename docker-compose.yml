@@ -1,0 +1,87 @@
+name: trading-bot
+
+x-app: &app
+  build: .
+  image: trading-bot:latest
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    TZ: Europe/London
+    BOT_DB: /data/bot.db
+    BOT_KILL_FILE: /data/KILL
+    BOT_STRATEGY: ${BOT_STRATEGY:-lite}
+    BOT_MODE: ${BOT_MODE:-dry-run}
+    IB_HOST: ib-gateway
+    IB_PORT: ${IB_PORT:-4004}
+    IB_CLIENT_ID: ${IB_CLIENT_ID:-1}
+    IB_UNIVERSE: ${IB_UNIVERSE:-ucits}
+  volumes:
+    # BOTDATA_DIR = host path (e.g. /srv/botdata EBS mount); default is the named volume.
+    - ${BOTDATA_DIR:-botdata}:/data
+  networks: [internal]
+
+secrets:
+  tws_password:
+    file: ${TWS_PASSWORD_SECRET:-./secrets/tws_password.txt}
+
+services:
+  ib-gateway:
+    image: ghcr.io/gnzsnz/ib-gateway:stable
+    restart: unless-stopped
+    environment:
+      TWS_USERID: ${TWS_USERID:?set TWS_USERID in .env}
+      TWS_PASSWORD_FILE: /run/secrets/tws_password
+      TRADING_MODE: ${TRADING_MODE:-paper}
+      READ_ONLY_API: ${READ_ONLY_API:-no}
+      TWOFA_TIMEOUT_ACTION: restart
+      RELOGIN_AFTER_TWOFA_TIMEOUT: "yes"
+      AUTO_RESTART_TIME: "11:59 PM"
+      TIME_ZONE: Europe/London
+    secrets: [tws_password]
+    # No ports published: API (4003 live / 4004 paper) reachable only on the internal network.
+    networks: [internal]
+
+  bot:
+    <<: *app
+    command: ["supercronic", "/app/deploy/crontab"]
+    depends_on: [ib-gateway]
+
+  dashboard:
+    <<: *app
+    command: ["streamlit", "run", "bot/dashboard.py", "--server.address", "0.0.0.0",
+              "--server.port", "8501", "--server.headless", "true"]
+    ports:
+      - "127.0.0.1:8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    profiles: [public]
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      DASH_USER: ${DASH_USER:-admin}
+      DASH_PASS_HASH: ${DASH_PASS_HASH:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on: [dashboard]
+    networks: [internal]
+
+volumes:
+  botdata:
+  caddydata:
+  caddyconfig:
+
+networks:
+  internal:

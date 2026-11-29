@@ -1,0 +1,4 @@
+# Run by supercronic in the `bot` container (TZ=Europe/London).
+# 22:30 London on weekdays = after the US close.
+CRON_TZ=Europe/London
+30 22 * * 1-5 cd /data && python -m bot.live.runner --${BOT_MODE:-dry-run} --strategy ${BOT_STRATEGY:-lite} --db ${BOT_DB:-/data/bot.db}

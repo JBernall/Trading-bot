@@ -1,0 +1,7 @@
+{$DOMAIN} {
+	encode gzip
+	basic_auth {
+		{$DASH_USER} {$DASH_PASS_HASH}
+	}
+	reverse_proxy dashboard:8501
+}
