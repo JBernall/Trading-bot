@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 from pandas.tseries.holiday import USFederalHolidayCalendar
 from bot import config
-from bot.config import Params
+from bot.config import Params, LITE
 from bot.contracts import Position
 from bot.live import guard
 from bot.live.alerts import notify
@@ -63,7 +63,7 @@ def kill(broker, st, reason, execute) -> int:
 
 
 def run(args, broker=None) -> int:
-    p = Params()
+    p = LITE if getattr(args, "strategy", "mark3") == "lite" else Params()
     st = State(args.db)
     positions = st.load_positions()
 
@@ -246,6 +246,7 @@ def main(argv=None, broker=None) -> int:
     g.add_argument("--execute", action="store_true")
     ap.add_argument("--i-understand-live", action="store_true")
     ap.add_argument("--db", default="bot.db")
+    ap.add_argument("--strategy", choices=["mark3", "lite"], default="mark3")
     args = ap.parse_args(argv)
     if args.execute and ib_port() not in PAPER_PORTS and not args.i_understand_live:
         print(f"Refusing --execute on non-paper port {ib_port()} (paper: {sorted(PAPER_PORTS)}). "
