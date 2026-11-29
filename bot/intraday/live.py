@@ -1,4 +1,4 @@
-"""Paper-trading runner for the noise-area strategy on MNQ (IBKR).
+"""Paper-trading runner for the noise-area strategy on a QQQ CFD or MNQ (IBKR).
 
     python -m bot.intraday.live                 # the session runner (cron 09:25 ET)
     python -m bot.intraday.live --flatten-only  # safety net (cron 15:57 and 12:57 ET): cancel MNQ orders, flatten
@@ -20,11 +20,20 @@ Live-only safety (never changes decisions on a normal day, see test_parity_*):
   * Start: cancel every working MNQ order (reqAllOpenOrders, any client), flatten MNQ in any contract.
   * Daily loss limit uses MNQ P&L only (own fills ledger, and IB reqPnLSingle when lower); sizing uses equity.
 
-Sizing: contracts = floor(equity_usd * leverage / (price * 2)), leverage = min(INTRADAY_LEVERAGE, strategy lev),
-capped by INTRADAY_MAX_CONTRACTS. Contract: nearest MNQ expiry with >= ROLL_DAYS (8) calendar days left.
+Instrument (INTRADAY_INSTRUMENT, default QQQ_CFD; "MNQ" below means "the traded instrument"):
+  * QQQ_CFD (default; the only viable one at ~$5k): signals from Stock('QQQ','SMART','USD') 5-min TRADES bars
+    (CFD history is unreliable), orders to the qualified CFD('QQQ','SMART','USD'); positions/orders/fills
+    filtered by the CFD conId. Shares = floor(equity_usd * leverage / price), leverage default 1, hard cap 5
+    (INTRADAY_LEVERAGE > 5 is refused, rc 4); skip the day if < 1 share; |position| <= INTRADAY_MAX_SHARES (1000).
+    Expected commission max($1, $0.005 x shares) is logged next to IB's real one. Never held overnight.
+  * MNQ (accounts >= ~$60k): contracts = floor(equity_usd * leverage / (price * 2)), capped by
+    INTRADAY_MAX_CONTRACTS; nearest expiry with >= ROLL_DAYS (8) calendar days left.
+  leverage = min(INTRADAY_LEVERAGE, strategy lev). Cost alert: 20-day avg all-in cost (slippage vs decision
+  price + real commission) > INTRADAY_MAX_COST_BP (default 1.5 for QQQ_CFD, 0.6 for MNQ).
 
-Env: INTRADAY_ENABLED (yes to run), INTRADAY_LEVERAGE (1), INTRADAY_SYMBOL (MNQ), INTRADAY_MAX_CONTRACTS (1),
-IB_CLIENT_ID_INTRADAY (2), IB_CLIENT_ID_INTRADAY_FLAT (3), BOT_DB, BOT_KILL_FILE, BOT_PAUSE_FILE.
+Env: INTRADAY_ENABLED (yes to run), INTRADAY_INSTRUMENT (QQQ_CFD), INTRADAY_LEVERAGE (1), INTRADAY_MAX_SHARES,
+INTRADAY_MAX_CONTRACTS (1), INTRADAY_MAX_COST_BP, IB_CLIENT_ID_INTRADAY (2), IB_CLIENT_ID_INTRADAY_FLAT (3),
+BOT_DB, BOT_KILL_FILE, BOT_PAUSE_FILE.
 Live (non-DU) accounts need TRADING_MODE=live + INTRADAY_ALLOW_LIVE=yes + a live port (4001/4003/7496);
 independent of the daily bot's BOT_ALLOW_LIVE.
 Heartbeat: meta.last_run_intraday {ts, date, status, trades, pnl, contracts, message}; contracts = real position.
@@ -39,7 +48,9 @@ import os
 import signal
 import sys
 import time
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Callable
 import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
@@ -69,6 +80,51 @@ TICKER = "MNQ"
 DAILY_LOSS_LIMIT = Params().daily_loss_limit   # 3 %, same as the backtest
 LIVE_PORTS = {4001, 4003, 7496}
 DONE = {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
+CFD_COMM_PER_SHARE, CFD_COMM_MIN = 0.005, 1.0   # IBKR UK US share/ETF CFDs, all fees included
+
+
+def cfd_commission(shares) -> float:
+    """Expected IBKR UK commission per CFD order: max($1, $0.005 x shares)."""
+    return max(CFD_COMM_MIN, CFD_COMM_PER_SHARE * abs(shares)) if shares else 0.0
+
+
+@dataclass(frozen=True)
+class Instrument:
+    """What is traded. Signals always come from `data_symbol` bars; orders go to the traded contract."""
+    name: str                   # INTRADAY_INSTRUMENT value
+    ticker: str                 # label in logs/state
+    mult: float                 # $ per price point per unit
+    tick: float                 # price increment for stop orders
+    unit: str                   # "contrato" / "acciones" (messages)
+    max_leverage: float | None  # hard cap (refuse above), None = no cap here
+    cost_alert_bp: float        # default INTRADAY_MAX_COST_BP
+    max_units_env: str          # env var with the |position| cap
+    max_units_default: int
+    expected_commission: Callable[[int], float | None] = lambda q: None
+
+
+MNQ_FUT = Instrument("MNQ", "MNQ", MULT, TICK, "contrato", None, COST_ALERT_BP, "INTRADAY_MAX_CONTRACTS", 1)
+# 1.5 bp default: at $5k the $1 minimum alone is ~1 bp/side at 2x (~2 bp at 1x), so 0.6 bp would always alert
+QQQ_CFD = Instrument("QQQ_CFD", "QQQ_CFD", 1.0, 0.01, "acciones", 5.0, 1.5, "INTRADAY_MAX_SHARES", 1000,
+                     cfd_commission)
+INSTRUMENTS = {i.name: i for i in (MNQ_FUT, QQQ_CFD)}
+DEFAULT_INSTRUMENT = "QQQ_CFD"
+
+
+def instrument_from_env() -> Instrument:
+    name = env("INTRADAY_INSTRUMENT", DEFAULT_INSTRUMENT).upper()
+    if name not in INSTRUMENTS:
+        raise ValueError(f"INTRADAY_INSTRUMENT must be one of {sorted(INSTRUMENTS)}, got {name!r}")
+    return INSTRUMENTS[name]
+
+
+def check_leverage(inst: Instrument, leverage: float) -> str | None:
+    """Error message if the requested leverage is not allowed for the instrument."""
+    if not np.isfinite(leverage) or leverage <= 0:
+        return f"INTRADAY_LEVERAGE must be > 0, got {leverage}"
+    if inst.max_leverage is not None and leverage > inst.max_leverage:
+        return f"INTRADAY_LEVERAGE={leverage} > hard cap {inst.max_leverage} for {inst.name} (FCA retail CFD cap); refused"
+    return None
 
 
 class Terminated(BaseException):
@@ -99,10 +155,11 @@ def front_month(expiries: list[str], today) -> str | None:
     return ok[0] if ok else None
 
 
-def target_contracts(equity, leverage, price, max_contracts) -> int:
+def target_contracts(equity, leverage, price, max_contracts, mult=MULT) -> int:
+    """Whole units (contracts or CFD shares) = floor(equity * leverage / (price * mult)), capped."""
     if equity <= 0 or price <= 0 or leverage <= 0:
         return 0
-    return int(min(math.floor(equity * leverage / (price * MULT) + 1e-9), max_contracts))
+    return int(min(math.floor(equity * leverage / (price * mult) + 1e-9), max_contracts))
 
 
 def to_days(bars: pd.DataFrame) -> list[pd.DataFrame]:
@@ -125,19 +182,19 @@ def to_days(bars: pd.DataFrame) -> list[pd.DataFrame]:
     return out
 
 
-def disaster_stop(side: int, fill: float, qty: int, budget: float, market: float) -> float:
+def disaster_stop(side: int, fill: float, qty: int, budget: float, market: float, mult=MULT, tick=TICK) -> float:
     """Stop price at which the position loses `budget` dollars, rounded away from the market and clamped to at
     least one tick on the protective side of `market`."""
-    raw = fill - side * max(budget, 0.0) / (qty * MULT)
+    raw = fill - side * max(budget, 0.0) / (qty * mult)
     if side > 0:
-        return math.floor(min(raw, market - TICK) / TICK) * TICK
-    return math.ceil(max(raw, market + TICK) / TICK) * TICK
+        return round(math.floor(min(raw, market - tick) / tick + 1e-9) * tick, 10)
+    return round(math.ceil(max(raw, market + tick) / tick - 1e-9) * tick, 10)
 
 
-def cost_bp(side: int, expected: float, fill: float, commission: float, qty: int) -> float:
+def cost_bp(side: int, expected: float, fill: float, commission: float, qty: int, mult=MULT) -> float:
     """All-in cost per side in bp: adverse slippage vs expected price + commission over notional."""
     slip = side * (fill - expected) / expected * 1e4
-    return slip + commission / (qty * fill * MULT) * 1e4
+    return slip + commission / (qty * fill * mult) * 1e4
 
 
 def allowed_accounts(accounts, port=None) -> bool:
@@ -159,14 +216,16 @@ class Trader:
     commission(h) -> float | None (None until real reports for all fills), pnl() -> float | None,
     sleep(s), connected(), reconnect() -> bool."""
 
-    def __init__(self, broker, st: State, leverage_cap=1.0, max_contracts=1, strategy=None):
-        self.b, self.st = broker, st
+    def __init__(self, broker, st: State, leverage_cap=1.0, max_contracts=1, strategy=None, inst=MNQ_FUT,
+                 max_cost_bp=None):
+        self.b, self.st, self.i = broker, st, inst
+        self.max_cost_bp = inst.cost_alert_bp if max_cost_bp is None else max_cost_bp
         self.cap, self.max_c = leverage_cap, max_contracts
         self.s = strategy or NoiseArea()
         self.halted = self.done = False
         self.trades, self.costs, self.unknown_costs = 0, [], 0
         self.day, self.sod, self.last_close = None, None, None
-        self.cash = 0.0                 # MNQ ledger: -sum(qty * px * MULT) - commissions (today's fills)
+        self.cash = 0.0                 # MNQ ledger: -sum(qty * px * self.i.mult) - commissions (today's fills)
         self.stop_h = None
         self.hb = {"status": "ok", "trades": 0, "pnl": 0.0, "contracts": 0, "message": ""}
 
@@ -200,7 +259,7 @@ class Trader:
     def day_pnl(self, price=None) -> float:
         """MNQ-only P&L today: own-fills ledger marked to `price`; IB's reqPnLSingle if it is worse."""
         price = price or self.last_close
-        own = self.cash + (self.position() * MULT * price if price else 0.0)
+        own = self.cash + (self.position() * self.i.mult * price if price else 0.0)
         ib = self.b.pnl()
         return min(own, ib) if ib is not None and np.isfinite(ib) else own
 
@@ -215,22 +274,25 @@ class Trader:
             self.b.sleep(POLL)
             waited += POLL
             comm = self.b.commission(h)
-        self.cash -= q * px * MULT + (comm or 0.0)
+        self.cash -= q * px * self.i.mult + (comm or 0.0)
         side = "BUY" if q > 0 else "SELL"
         self.trades += 1
         if comm is None:
             self.unknown_costs += 1
             cost = "unknown (no commission report)"
         elif expected:
-            bp = cost_bp(1 if q > 0 else -1, expected, px, comm, abs(q))
+            sgn = 1 if q > 0 else -1
+            bp = cost_bp(sgn, expected, px, comm, abs(q), self.i.mult)
+            slip = cost_bp(sgn, expected, px, 0.0, abs(q), self.i.mult)
             self.costs.append(bp)
-            cost = f"{bp:.2f}bp"
+            cost = f"{bp:.2f}bp (slip {slip:.2f}bp)"
         else:
             cost = "n/a"
-        self.st.log_order(TICKER, side, abs(q), "MKT", px, "filled")
-        self.st.log_decision(self.day, TICKER, reason, f"{side} {abs(q)} expected={expected} fill={px:.2f} "
-                             f"comm={comm} cost={cost}" + (f" contract={key}" if key else ""))
-        notify(f"INTRADAY {reason}: {side} {abs(q)} {TICKER} @ {px:.2f} (exp {expected}, cost {cost})")
+        exp_comm = self.i.expected_commission(abs(q))
+        self.st.log_order(self.i.ticker, side, abs(q), "MKT", px, "filled")
+        self.st.log_decision(self.day, self.i.ticker, reason, f"{side} {abs(q)} expected={expected} fill={px:.2f} "
+                             f"comm={comm} exp_comm={exp_comm} cost={cost}" + (f" contract={key}" if key else ""))
+        notify(f"INTRADAY {reason}: {side} {abs(q)} {self.i.ticker} @ {px:.2f} (exp {expected}, cost {cost})")
         return q
 
     def clear_working(self, stops=False) -> bool:
@@ -270,10 +332,10 @@ class Trader:
         side, price = int(np.sign(pos)), ref_price or self.last_close
         mark = self.last_close or price
         # budget left = 3 % of start equity + today's P&L, measured as if marked at the entry price
-        budget = (self.sod or 0.0) * DAILY_LOSS_LIMIT + self.cash + pos * MULT * price
-        lvl = disaster_stop(side, price, abs(pos), budget, mark)
+        budget = (self.sod or 0.0) * DAILY_LOSS_LIMIT + self.cash + pos * self.i.mult * price
+        lvl = disaster_stop(side, price, abs(pos), budget, mark, self.i.mult, self.i.tick)
         self.stop_h = self.b.stop(pos, lvl)
-        self.st.log_order(TICKER, "SELL" if pos > 0 else "BUY", abs(pos), "STP", lvl, "sent")
+        self.st.log_order(self.i.ticker, "SELL" if pos > 0 else "BUY", abs(pos), "STP", lvl, "sent")
         log.info("disaster stop %s %s @ %.2f (budget %.0f)", "SELL" if pos > 0 else "BUY", abs(pos), lvl, budget)
 
     def market(self, qty, expected, reason, key=None) -> int:
@@ -281,7 +343,7 @@ class Trader:
         if qty == 0:
             return 0
         if not self.clear_working():
-            self.error(f"{reason}: a non-stop {TICKER} order is still working; not sending a new one")
+            self.error(f"{reason}: a non-stop {self.i.ticker} order is still working; not sending a new one")
             return 0
         pos = int(self.b.positions().get(key if key is not None else self.b.key, 0))
         if abs(pos + qty) > self.max_c and abs(pos + qty) > abs(pos):
@@ -290,7 +352,7 @@ class Trader:
         side = "BUY" if qty > 0 else "SELL"
         h = self.b.market(qty, key)
         if not self._wait(h, FILL_TIMEOUT) or self.b.status(h) != "Filled":
-            self.st.log_order(TICKER, side, abs(qty), "MKT", expected, f"timeout:{self.b.status(h)}")
+            self.st.log_order(self.i.ticker, side, abs(qty), "MKT", expected, f"timeout:{self.b.status(h)}")
             if not self._cancel(h):
                 self.error(f"{reason}: {side} {abs(qty)} not filled in {FILL_TIMEOUT}s and cancel NOT confirmed "
                            f"(status {self.b.status(h)})")
@@ -322,7 +384,7 @@ class Trader:
         if pos != 0:
             if self.stop_h is None and not any(s for _, s in self.b.open_orders()):
                 self.place_stop(pos, price)
-            self.error(f"{reason}: NOT FLAT after {EXIT_ATTEMPTS} attempts, position {pos} {TICKER} "
+            self.error(f"{reason}: NOT FLAT after {EXIT_ATTEMPTS} attempts, position {pos} {self.i.ticker} "
                        f"(disaster stop left in place)", "CRITICAL")
             return False
         return True
@@ -331,12 +393,12 @@ class Trader:
         """Cancel every MNQ order and flatten MNQ in every contract (start-up and the flatten-only job)."""
         ok = self.clear_working(stops=True)
         if not ok:
-            self.error(f"{reason}: some {TICKER} orders could not be cancelled")
+            self.error(f"{reason}: some {self.i.ticker} orders could not be cancelled")
         for key, qty in list(self.b.positions().items()):
             if not qty:
                 continue
-            self.st.log_event("ERROR", f"intraday {reason}: found {qty} {TICKER} (contract {key})")
-            notify(f"INTRADAY ALERT {reason}: found {qty} {TICKER} (contract {key}), flattening")
+            self.st.log_event("ERROR", f"intraday {reason}: found {qty} {self.i.ticker} (contract {key})")
+            notify(f"INTRADAY ALERT {reason}: found {qty} {self.i.ticker} (contract {key}), flattening")
             for _ in range(EXIT_ATTEMPTS):
                 q = int(self.b.positions().get(key, 0))
                 if not q or not self.clear_working(stops=True):
@@ -366,8 +428,9 @@ class Trader:
             return f"error:not enough history for sigma/vol ({len(history)} sessions): missing market data?"
         self.sod = self.b.equity()
         price = self.last_close = float(history[-1]["close"].iloc[-1])
-        if target_contracts(self.sod, self.cap, price, self.max_c) < 1:
-            return f"nothing:capital insuficiente (equity {self.sod:,.0f} < 1 contrato a {self.cap}x, precio {price:.2f})"
+        if target_contracts(self.sod, self.cap, price, self.max_c, self.i.mult) < 1:
+            return (f"nothing:capital insuficiente (equity {self.sod:,.0f} < 1 {self.i.unit} {self.i.ticker} a "
+                    f"{self.cap}x, precio {price:.2f})")
         return None
 
     def on_bar(self, bars: pd.DataFrame):
@@ -391,8 +454,8 @@ class Trader:
         if pnl <= -self.sod * DAILY_LOSS_LIMIT:
             self.halted = True
             self.flatten("loss_limit", c)
-            self.st.log_event("CRITICAL", f"intraday daily loss limit: MNQ P&L {pnl:,.0f} vs start {self.sod:,.0f}")
-            notify(f"INTRADAY daily loss limit hit ({pnl / self.sod:.2%} MNQ): flat, stopped for the day")
+            self.st.log_event("CRITICAL", f"intraday daily loss limit: {self.i.ticker} P&L {pnl:,.0f} vs start {self.sod:,.0f}")
+            notify(f"INTRADAY daily loss limit hit ({pnl / self.sod:.2%} {self.i.ticker}): flat, stopped for the day")
             self.hb["message"] = "daily loss limit"
             return
         pos = self.position()
@@ -403,7 +466,7 @@ class Trader:
             return
         new = act["side"]
         if guard.pause_file_present() and new != 0 and new != side:
-            self.st.log_decision(self.day, TICKER, "paused", f"signal {new} ignored (PAUSE)")
+            self.st.log_decision(self.day, self.i.ticker, "paused", f"signal {new} ignored (PAUSE)")
             new = 0 if side else side
         if new == side:
             target = pos
@@ -411,8 +474,8 @@ class Trader:
             target = 0
         else:
             lev = min(self.cap, act.get("lev", self.cap))
-            target = new * target_contracts(self.b.equity(), lev, c, self.max_c)
-        self.st.log_decision(self.day, TICKER, "check",
+            target = new * target_contracts(self.b.equity(), lev, c, self.max_c, self.i.mult)
+        self.st.log_decision(self.day, self.i.ticker, "check",
                              f"close={c:.2f} side {side}->{new} target={target} reason={act.get('reason', 'signal')}")
         if target != pos:
             if pos and np.sign(target) != side:          # exit first (like the backtest: close, then enter)
@@ -468,8 +531,9 @@ class Trader:
         last = hist[-COST_WINDOW:]
         n = sum(h["n"] for h in last)
         avg = sum(h["bp"] * h["n"] for h in last) / n if n else 0.0
-        if len(last) >= COST_WINDOW and avg > COST_ALERT_BP:
-            notify(f"INTRADAY COST ALERT: {COST_WINDOW}-day avg all-in cost {avg:.2f} bp/side > {COST_ALERT_BP}")
+        if len(last) >= COST_WINDOW and avg > self.max_cost_bp:
+            notify(f"INTRADAY COST ALERT: {COST_WINDOW}-day avg all-in cost (slippage + commission) {avg:.2f} "
+                   f"bp/side > INTRADAY_MAX_COST_BP={self.max_cost_bp}")
         return avg
 
 
@@ -513,12 +577,17 @@ def run_session(trader: Trader, feed, now_fn, sleep_fn, day_open, day_close) -> 
 
 
 # ----------------------------------------------------------------------------------- IB adapter
-class IBFutures:
-    """ib_async adapter. Handles are ib_async Trade objects."""
+class IBRunner:
+    """ib_async adapter for the traded instrument. Handles are ib_async Trade objects.
 
-    def __init__(self, symbol="MNQ", client_id=None, front=True):
+    MNQ: data and orders on the front-month future; ours = any MNQ future (all expiries).
+    QQQ_CFD: data from the underlying Stock('QQQ','SMART','USD') 5-min TRADES bars (CFD history is unreliable),
+    orders to CFD('QQQ','SMART','USD'); ours = exactly the qualified CFD conId (positions, orders, fills)."""
+
+    def __init__(self, inst: Instrument = MNQ_FUT, client_id=None, front=True):
         from bot.live.broker import IBBroker, ib_port
-        self.symbol = symbol
+        self.inst = inst
+        self.symbol = "MNQ" if inst is MNQ_FUT else "QQQ"
         self.cid = int(client_id if client_id is not None else env("IB_CLIENT_ID_INTRADAY", "2"))
         self.host, self._port = env("IB_HOST", "127.0.0.1"), ib_port()
         self.base = IBBroker(client_id=self.cid)
@@ -527,8 +596,15 @@ class IBFutures:
         self.ib.errorEvent += self._on_error
         self.ib.disconnectedEvent += self._on_disconnect
         self.contracts = {}
-        self.contract = self._front() if front else None
-        self.key = self.contract.conId if front else None
+        self.contract = self.data_contract = None
+        if inst is MNQ_FUT:
+            if front:
+                self.contract = self.data_contract = self._front()
+        else:
+            # the flatten-only job also needs the CFD conId to filter positions/orders
+            self.contract = self._qualify_cfd()
+            self.data_contract = self._qualify_stock() if front else None
+        self.key = self.contract.conId if self.contract is not None else None
         self.bars = None
         self._pnl = None
         if front:
@@ -561,11 +637,34 @@ class IBFutures:
         log.info("front month %s %s conId=%s", c.localSymbol, exp, c.conId)
         return c
 
-    def _is_mnq(self, c):
-        return c.symbol == self.symbol and c.secType == "FUT"
+    def _qualified(self, c, what):
+        q = [x for x in (self.ib.qualifyContracts(c) or []) if x is not None]
+        if not q or not getattr(q[0], "conId", 0):
+            raise RuntimeError(f"could not qualify {what} (no conId): CFD/market-data permission missing?")
+        return q[0]
+
+    def _qualify_cfd(self):
+        from ib_async import CFD
+        c = self._qualified(CFD(self.symbol, "SMART", "USD"), f"CFD {self.symbol}")
+        if c.secType != "CFD":
+            raise RuntimeError(f"qualified {self.symbol} is {c.secType}, not CFD")
+        self.contracts[c.conId] = c
+        log.info("CFD %s conId=%s", c.symbol, c.conId)
+        return c
+
+    def _qualify_stock(self):
+        from ib_async import Stock
+        c = self._qualified(Stock(self.symbol, "SMART", "USD"), f"Stock {self.symbol}")
+        log.info("data from underlying %s STK conId=%s", c.symbol, c.conId)
+        return c
+
+    def _is_ours(self, c):
+        if self.inst is MNQ_FUT:
+            return c.symbol == self.symbol and c.secType == "FUT"
+        return c.conId == self.key
 
     def history_and_stream(self) -> pd.DataFrame:
-        self.bars = self.ib.reqHistoricalData(self.contract, "", HISTORY_DURATION, "5 mins", "TRADES",
+        self.bars = self.ib.reqHistoricalData(self.data_contract, "", HISTORY_DURATION, "5 mins", "TRADES",
                                               useRTH=True, formatDate=2, keepUpToDate=True)
         return self.frame()
 
@@ -588,16 +687,16 @@ class IBFutures:
     def positions(self) -> dict:
         out = {}
         for p in self.ib.reqPositions():              # fresh, not the cached ib.positions()
-            if self._is_mnq(p.contract) and p.position:
+            if self._is_ours(p.contract) and p.position:
                 c = p.contract
-                c.exchange = c.exchange or "CME"
+                c.exchange = c.exchange or ("CME" if self.inst is MNQ_FUT else "SMART")
                 self.contracts.setdefault(c.conId, c)
                 out[c.conId] = out.get(c.conId, 0) + int(p.position)
         return out
 
     def open_orders(self):
         return [(t, t.order.orderType == "STP") for t in self.ib.reqAllOpenOrders()
-                if self._is_mnq(t.contract) and t.orderStatus.status not in DONE]
+                if self._is_ours(t.contract) and t.orderStatus.status not in DONE]
 
     def market(self, qty, key=None):
         from ib_async import MarketOrder
@@ -659,6 +758,9 @@ class IBFutures:
             self.base.disconnect()
 
 
+IBFutures = IBRunner      # backwards-compatible name
+
+
 # ----------------------------------------------------------------------------------- main
 def _on_signal(signum, frame):
     raise Terminated(f"signal {signum}")
@@ -688,8 +790,9 @@ def flatten_only(broker=None, now_fn=None) -> int:
         if times is None or not (times[1] - FLAT_BEFORE <= now <= times[1] + pd.Timedelta(hours=4)):
             hb.update(status="nothing", message="not in the flatten window of a session")
             return (rc := 0)
-        broker = broker or IBFutures(client_id=int(env("IB_CLIENT_ID_INTRADAY_FLAT", "3")), front=False)
-        t = Trader(broker, st, max_contracts=10**6)
+        inst = instrument_from_env()
+        broker = broker or IBRunner(inst, client_id=int(env("IB_CLIENT_ID_INTRADAY_FLAT", "3")), front=False)
+        t = Trader(broker, st, max_contracts=10**6, inst=inst)
         t.day = now.date()
         t.hb = hb
         hb.update(status="ok")
@@ -700,8 +803,8 @@ def flatten_only(broker=None, now_fn=None) -> int:
         ok = t.flatten_all("flatten_only")
         hb["trades"] = t.trades
         if found and hb["status"] == "ok":
-            hb["message"] = "found MNQ orders/positions after the runner; cleaned"
-            notify("INTRADAY flatten-only: found MNQ orders/positions after close-5; cancelled/flattened")
+            hb["message"] = f"found {inst.ticker} orders/positions after the runner; cleaned"
+            notify(f"INTRADAY flatten-only: found {inst.ticker} orders/positions after close-5; cancelled/flattened")
         return (rc := 0 if ok else 1)
     except Exception as e:
         hb.update(status="error", message=repr(e))
@@ -735,8 +838,17 @@ def main(argv=None, broker=None, now_fn=None, sleep_fn=None) -> int:
         if env("INTRADAY_ENABLED", "no").lower() != "yes":
             hb.update(status="disabled", message="INTRADAY_ENABLED != yes")
             return (rc := 0)
-        if env("INTRADAY_SYMBOL", "MNQ") != "MNQ":
-            hb.update(message=f"only MNQ supported, got {env('INTRADAY_SYMBOL', '')}")
+        try:
+            inst = instrument_from_env()
+            lev = float(env("INTRADAY_LEVERAGE", "1"))
+            max_cost = float(env("INTRADAY_MAX_COST_BP", "") or inst.cost_alert_bp)
+        except ValueError as e:
+            hb.update(message=str(e))
+            notify(f"INTRADAY REFUSED: {e}")
+            return (rc := 4)
+        if (why := check_leverage(inst, lev)):
+            hb.update(message=why)
+            notify(f"INTRADAY REFUSED: {why}")
             return (rc := 4)
         now = now_fn()
         times = session_times(now.date())
@@ -747,9 +859,9 @@ def main(argv=None, broker=None, now_fn=None, sleep_fn=None) -> int:
         if now >= day_close - FLAT_BEFORE:
             hb.update(status="nothing", message="started after flatten time")
             return (rc := 0)
-        broker = broker or IBFutures()
-        trader = Trader(broker, st, leverage_cap=float(env("INTRADAY_LEVERAGE", "1")),
-                        max_contracts=int(env("INTRADAY_MAX_CONTRACTS", "1")))
+        broker = broker or IBRunner(inst)
+        trader = Trader(broker, st, leverage_cap=lev, inst=inst, max_cost_bp=max_cost,
+                        max_contracts=int(env(inst.max_units_env, str(inst.max_units_default))))
         hb = trader.hb
         trader.day = day_open.date()
         if guard.kill_file_present():
@@ -768,7 +880,7 @@ def main(argv=None, broker=None, now_fn=None, sleep_fn=None) -> int:
             if status != "nothing":
                 notify(f"INTRADAY STOP: {msg}")
             return (rc := 4 if status == "refused" else 0 if status == "nothing" else 1)
-        notify(f"INTRADAY start {day_open.date()}: equity {trader.sod:,.0f}, cap {trader.cap}x, max {trader.max_c}")
+        notify(f"INTRADAY start {day_open.date()} {inst.ticker}: equity {trader.sod:,.0f}, cap {trader.cap}x, max {trader.max_c}")
         run_session(trader, broker.frame, now_fn, sleep_fn or broker.sleep, day_open, day_close)
         trader.hb["trades"] = trader.trades
         trader.hb["contracts"] = abs(trader.position()) if broker.connected() else trader.hb["contracts"]
