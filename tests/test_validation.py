@@ -19,7 +19,7 @@ def test_benchmarks():
     b = validation.benchmarks(_frames(), "2012-01-01", None, 1000)
     assert set(b) == {"buy_hold", "tsmom"}
     bh, ts = b["buy_hold"], b["tsmom"]
-    assert bh.iloc[0] == 1000 and ts.iloc[0] == 1000
+    assert 999 < bh.iloc[0] <= 1000 and 999 < ts.iloc[0] <= 1000   # day 0 pays the initial-buy cost
     assert ts.iloc[-1] > bh.iloc[-1] and ts.iloc[-1] > 1000   # momentum holds only UP
 
 
@@ -60,7 +60,8 @@ def test_stress_costs_restores(monkeypatch):
     assert config.COST_PER_SIDE == before
 
 
-def test_benchmarks_ffill_union_calendar():
+def test_benchmarks_ffill_union_calendar(monkeypatch):
+    monkeypatch.setitem(config.COST_PER_SIDE, "default", 0.0)
     idx = pd.bdate_range("2019-12-23", periods=20)
     c = pd.Series(100.0, index=idx)
     c.loc["2020-01-13":] = 110.0                                # +10% on a Monday
