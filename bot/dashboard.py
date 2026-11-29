@@ -98,6 +98,7 @@ def status(lr):
 # ---------------- Sidebar: controles ----------------
 with st.sidebar:
     st.header("Controles")
+    st.caption("Pausar / Cerrar todo / Reanudar aplican a **ambas** estrategias: diaria e intradía (MNQ).")
     lr0 = last_run()
     st.write(f"**Estrategia:** {os.environ.get('BOT_STRATEGY') or lr0.get('strategy', '—')}")
     st.write(f"**Modo:** {os.environ.get('BOT_MODE') or lr0.get('mode', '—')}")
@@ -182,6 +183,87 @@ def live():
 
 
 live()
+
+# ---------------- Intradía (MNQ) ----------------
+COST_LIMIT_BP, COST_WINDOW, MNQ_MULT = 0.6, 20, 2.0
+_DETAIL = r"expected=(?P<esperado>[-\d.]+) fill=(?P<ejecutado>[-\d.]+) comm=(?P<comision>[-\d.]+) cost=(?P<coste_bp>[-\d.]+)bp"
+
+
+def meta_json(key, default):
+    m = q(f"SELECT value FROM meta WHERE key='{key}'")
+    try:
+        return json.loads(m.iloc[0, 0]) if len(m) else default
+    except Exception:
+        return default
+
+
+def intraday_badge(hb):
+    if not hb:
+        return "⚪ Sin ejecuciones intradía todavía", "info"
+    s, msg = hb.get("status"), hb.get("message") or ""
+    if s == "disabled":
+        return "⚪ Desactivado (INTRADAY_ENABLED ≠ yes)", "info"
+    if s == "nothing" and "capital insuficiente" in msg:
+        return f"💤 Capital insuficiente — {msg}", "warning"
+    if s == "nothing":
+        return f"🟡 Sin señal — {msg}" if msg else "🟡 Sin señal", "info"
+    if s == "ok":
+        return ("🟢 Operó" if hb.get("trades") else "🟡 Sin señal"), ("success" if hb.get("trades") else "info")
+    return f"⚠️ Error — {s}: {msg}", "warning"
+
+
+def avg_cost(hist):
+    last = hist[-COST_WINDOW:]
+    n = sum(h.get("n", 0) for h in last)
+    return (sum(h["bp"] * h.get("n", 0) for h in last) / n) if n else None
+
+
+def intraday_pnl(orders):
+    """Cumulative realised P&L ($) from filled MNQ orders (FIFO-free: position returns to flat each day)."""
+    pos, cash, out = 0, 0.0, []
+    for o in orders.itertuples():
+        sgn = 1 if o.side == "BUY" else -1
+        pos += sgn * o.qty
+        cash -= sgn * o.qty * o.price * MNQ_MULT
+        if pos == 0:
+            out.append((o.ts, cash))
+    return pd.Series(dict(out), name="P&L acumulado $") if out else None
+
+
+st.header("Intradía (MNQ)")
+hb = meta_json("last_run_intraday", {})
+text, kind = intraday_badge(hb)
+getattr(st, kind)(f"### {text}")
+c = st.columns(3)
+c[0].metric("P&L intradía (última sesión)", f"{hb.get('pnl') or 0:+,.0f} $" if hb else "—")
+c[1].metric("Contratos", hb.get("contracts", 0) if hb else "—")
+c[2].metric("Última ejecución intradía", " · ".join(x for x in (ago(hb.get("ts")), hb.get("date")) if x) if hb else "—")
+
+avg = avg_cost(meta_json("intraday_costs", []))
+if avg is None:
+    st.caption(f"Coste medio: sin fills todavía (límite {COST_LIMIT_BP} bp/lado).")
+elif avg > COST_LIMIT_BP:
+    st.error(f"🔴 Coste medio {COST_WINDOW} sesiones: {avg:.2f} bp/lado > límite {COST_LIMIT_BP}")
+else:
+    st.success(f"🟢 Coste medio {COST_WINDOW} sesiones: {avg:.2f} bp/lado ≤ límite {COST_LIMIT_BP}")
+
+st.subheader("Últimas órdenes MNQ")
+dec = q("SELECT date AS fecha, action AS motivo, detail FROM decisions WHERE ticker='MNQ' "
+        "AND detail LIKE '%expected=%' ORDER BY id DESC LIMIT 20")
+if len(dec):
+    t = pd.concat([dec[["fecha", "motivo"]], dec.detail.str.split(" ", n=2, expand=True)[[0, 1]]
+                   .set_axis(["lado", "cantidad"], axis=1), dec.detail.str.extract(_DETAIL).astype(float)], axis=1)
+    st.dataframe(t.style.format(precision=2), hide_index=True, width="stretch")
+else:
+    st.caption("Sin órdenes intradía registradas.")
+
+orders = q("SELECT ts, side, qty, price FROM orders WHERE ticker='MNQ' AND status='filled' ORDER BY id")
+pnl = intraday_pnl(orders) if len(orders) else None
+if pnl is not None:
+    st.subheader("P&L intradía acumulado")
+    st.line_chart(pnl)
+else:
+    st.caption("Sin operaciones cerradas para el gráfico de P&L.")
 
 # ---------------- Backtest ----------------
 with st.expander("📊 Backtest"):
