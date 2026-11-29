@@ -11,6 +11,8 @@ x-app: &app
     TZ: Europe/London
     BOT_DB: /data/bot.db
     BOT_KILL_FILE: /data/KILL
+    BOT_CACHE_DIR: /data/cache
+    BOT_RESULTS: /data/results
     BOT_STRATEGY: ${BOT_STRATEGY:-lite}
     BOT_MODE: ${BOT_MODE:-dry-run}
     IB_HOST: ib-gateway
