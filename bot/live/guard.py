@@ -62,3 +62,27 @@ def reconcile(db_positions: dict[str, float], broker_positions: dict[str, float]
         if abs(a - b) > 1e-6:
             out.append(f"{t}: db={a} broker={b}")
     return out
+
+
+def check_passive_orders(orders, prices: dict[str, float], equity: float, cash: float,
+                         weights: dict[str, float], band: float) -> tuple[list, list[str]]:
+    """Passive mode: per-order notional <= (target weight + band) of equity, max orders/day, and no margin
+    (buys must fit in cash + this run's sell proceeds). Sells are always kept. `prices` = order prices."""
+    kept, violations = [], []
+    avail = cash + sum(o.qty * prices.get(o.ticker, 0) for o in orders if o.side == "SELL")
+    for o in orders:
+        px = prices.get(o.ticker, 0)
+        if o.side == "SELL":
+            kept.append(o)
+        elif o.qty <= 0 or px <= 0:
+            violations.append(f"{o.ticker}: bad qty/price")
+        elif o.qty * px > (weights.get(o.ticker, 0) + band) * equity:
+            violations.append(f"{o.ticker}: order {o.qty * px:.0f} > {weights.get(o.ticker, 0) + band:.0%} equity")
+        elif o.qty * px > avail + 1e-6:
+            violations.append(f"{o.ticker}: order {o.qty * px:.0f} > cash {avail:.0f} (no margin)")
+        elif len(kept) >= MAX_ORDERS_PER_DAY:
+            violations.append(f"{o.ticker}: max {MAX_ORDERS_PER_DAY} orders/day")
+        else:
+            kept.append(o)
+            avail -= o.qty * px
+    return kept, violations

@@ -14,6 +14,15 @@ Un servidor pequeño en Amazon Web Services (AWS, región Londres `eu-west-2`) q
 
 **Tiempo estimado:** 1–2 horas de trabajo tuyo, más 1–3 días de espera de IBKR (aprobación de cuenta y suscripciones de datos).
 
+### 0.1 Modo pasivo (por defecto)
+
+Con 5.000 $ el análisis recomienda **pasivo** para dinero real, y es el modo por defecto (`BOT_STRATEGY=passive`; `lite` y `mark3` siguen disponibles).
+
+- **Qué hace:** compra una cartera 60/40 (60 % `SPY` → `CSPX` en UCITS, 40 % `IEF` → `IBTM`) con acciones enteras, dejando ≈1 % en efectivo para comisiones. Después solo rebalancea si algún peso se desvía más de ±5 puntos del objetivo o en la primera sesión de enero (lo que llegue antes). Órdenes de menos de 200 $ se omiten. Suelen ser 1–2 rebalanceos al año y costes casi nulos. Sin stops ni take profit.
+- **Cambiar los pesos:** `PASSIVE_WEIGHTS` en `app.env` / `.env`, p. ej. `PASSIVE_WEIGHTS=SPY:1.0` para 100 % bolsa. Ojo: una cartera solo de acciones ha tenido caídas de −33 % o peores (2020, 2008 fue −50 %); el 60/40 cae bastante menos.
+- **Seguridad:** en pasivo el kill switch automático (pérdida diaria / drawdown) **no vende**: vender en plena caída es justo el error que el pasivo evita. El archivo `KILL` manual (botón «Cerrar todo» del panel) sigue cancelando y vendiendo todo; `PAUSE` impide nuevas compras. Nunca usa margen: las compras que no caben en el efectivo se rechazan.
+- **¿Hace falta AWS?** Para este modo el servidor es excesivo: cuesta ≈8–10 % al año de 5.000 $, más que todo lo que ahorra. Es equivalente ejecutar el bot en local con Docker una vez por semana (`docker compose run --rm bot python -m bot.live.runner --execute`), o incluso rebalancear a mano dos veces al año en la web de IBKR.
+
 ---
 
 ## 1. Interactive Brokers UK

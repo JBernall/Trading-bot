@@ -91,7 +91,7 @@ def status(lr):
         why = "sin ejecutar hace más de 2 días hábiles" if stale else lr.get("message", "")
         return f"⚠️ Error — {lr.get('status', '?')}: {why}", "warning"
     if lr.get("mode") == "execute":
-        return "🟢 Operando", "success"
+        return ("🟢 Pasiva" if lr.get("strategy") == "passive" else "🟢 Operando"), "success"
     return "🟡 Simulación (dry-run)", "info"
 
 
@@ -121,6 +121,27 @@ with st.sidebar:
             with open(KILL, "w") as f:
                 f.write(f"{datetime.now().isoformat()} dashboard\nDelete this file to re-enable the bot.\n")
             st.rerun()
+
+
+def passive_weights(pos, cap):
+    st.subheader("Cartera pasiva: objetivo vs actual")
+    try:
+        from bot.passive import BAND, parse_weights
+        w = parse_weights()
+    except Exception as e:
+        st.caption(f"PASSIVE_WEIGHTS no válido: {e}")
+        return
+    px = last_prices()
+    val = {t: q_ * px.get(t, ep) for t, q_, ep in zip(pos.ticker, pos.qty, pos.entry_price)} if len(pos) else {}
+    if not cap:
+        st.caption("Sin capital registrado todavía.")
+        return
+    t = pd.DataFrame({"ticker": sorted(set(w) | set(val))})
+    t["objetivo %"] = t.ticker.map(w).fillna(0) * 100
+    t["actual %"] = t.ticker.map(val).fillna(0) / cap * 100
+    t["desvío %"] = t["actual %"] - t["objetivo %"]
+    st.dataframe(t.style.format(precision=1), hide_index=True, width="stretch")
+    st.caption(f"Rebalancea si algún desvío supera ±{BAND:.0%} o en la primera sesión de enero.")
 
 
 # ---------------- Panel en vivo ----------------
@@ -157,6 +178,9 @@ def live():
             st.line_chart(pd.read_csv(bt[0], index_col=0, parse_dates=True))
         else:
             st.info("Sin datos todavía. Arranca el bot o ejecuta `python -m bot.validation --quick`.")
+
+    if lr.get("strategy") == "passive":
+        passive_weights(pos, cap)
 
     st.subheader("Posiciones")
     if len(pos):

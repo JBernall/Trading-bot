@@ -2,6 +2,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -128,3 +129,23 @@ def test_intraday_populated(env):
 def test_intraday_cost_over_limit(env):
     _db(env, {"status": "ok"}, [{"date": "2026-11-27", "bp": 0.9, "n": 4}])
     assert any("Coste medio" in e.value for e in run().error)
+
+
+def test_passive_view(env, monkeypatch):
+    monkeypatch.delenv("PASSIVE_WEIGHTS", raising=False)
+    con = sqlite3.connect(env / "bot.db")
+    con.executescript(SCHEMA + "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);")
+    now = pd.Timestamp.now().isoformat(timespec="seconds")
+    con.execute("INSERT INTO meta VALUES('last_run', ?)", (json.dumps(
+        {"ts": now, "date": now[:10], "orders": 0, "status": "ok", "mode": "execute", "equity": 5000,
+         "strategy": "passive"}),))
+    con.execute("INSERT INTO positions VALUES('SPY', 30, 100, '2026-11-01', 0, 0, 0, 1)")
+    con.execute("INSERT INTO equity VALUES('2026-11-27', 5000, 0)")
+    con.commit()
+    con.close()
+    at = run()
+    assert any("Pasiva" in e.value for e in at.success)
+    assert any(h.value.startswith("Cartera pasiva") for h in at.subheader)
+    df = at.dataframe[0].value
+    df = getattr(df, "data", df)
+    assert {"objetivo %", "actual %", "desvío %"} <= set(df.columns)

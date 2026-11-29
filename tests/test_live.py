@@ -10,6 +10,11 @@ from bot.live.state import State
 DATES = pd.bdate_range("2026-01-01", periods=5)
 
 
+@pytest.fixture(autouse=True)
+def _active_strategy(monkeypatch):   # these tests exercise the active path; passive is the default
+    monkeypatch.setenv("BOT_STRATEGY", "mark3")
+
+
 def frame(close=100.0, high=101.0):
     return pd.DataFrame({"open": close, "high": high, "low": close - 1, "close": close, "volume": 1e6}, index=DATES)
 
@@ -41,6 +46,7 @@ def test_reconcile():
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOT_STRATEGY", "mark3")   # also for modules re-using this fixture
     monkeypatch.setattr(runner.config, "TICKERS", ["SPY", "GLD", "XLK"])
     monkeypatch.setattr(runner.data, "load_prices", lambda tickers, start, *a, **k: {t: frame() for t in tickers})
     monkeypatch.setattr(runner.indicators, "add_indicators", lambda df, p: df)

@@ -32,7 +32,7 @@ docker compose logs -f ib-gateway dashboard
 ## Manual runs
 
 ```sh
-docker compose run --rm bot python -m bot.live.runner --dry-run --strategy lite --db /data/bot.db
+docker compose run --rm bot python -m bot.live.runner --dry-run --db /data/bot.db   # default BOT_STRATEGY=passive (60/40, PASSIVE_WEIGHTS); --strategy lite|mark3 for the active ones
 docker compose run --rm bot python -m bot.live.watchdog          # dead-man check (exit 1 + Telegram if unhealthy)
 docker compose run --rm bot sh /app/deploy/backtest.sh   # writes /data/results/*
 docker compose run --rm bot ls /data/results

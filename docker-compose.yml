@@ -21,7 +21,8 @@ x-app: &app
     BOT_PAUSE_FILE: /data/PAUSE
     BOT_CACHE_DIR: /data/cache
     BOT_RESULTS: /data/results
-    BOT_STRATEGY: ${BOT_STRATEGY:-lite}
+    BOT_STRATEGY: ${BOT_STRATEGY:-passive}
+    PASSIVE_WEIGHTS: ${PASSIVE_WEIGHTS:-SPY:0.6,IEF:0.4}
     BOT_MODE: ${BOT_MODE:-dry-run}
     TRADING_MODE: ${TRADING_MODE:-paper}
     BOT_ALLOW_LIVE: ${BOT_ALLOW_LIVE:-no}
