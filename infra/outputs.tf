@@ -7,7 +7,7 @@ output "public_ip" {
 }
 
 output "dashboard_port_forward_command" {
-  value = "aws ssm start-session --target ${aws_instance.bot.id} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"8501\"],\"localPortNumber\":[\"8501\"]}' --region ${var.region}"
+  value = "aws ssm start-session --target ${aws_instance.bot.id} --document-name AWS-StartPortForwardingSession --parameters portNumber=8501,localPortNumber=8501 --region ${var.region}"
 }
 
 output "shell_command" {

@@ -56,6 +56,14 @@ def ts_naive(ts):
     return t.tz_convert(None) if t.tzinfo else t
 
 
+def run_label(lr):
+    """'hace X · 2026-11-27 · 3 órdenes' from meta.last_run."""
+    if not lr:
+        return "—"
+    n = lr.get("orders") or 0
+    return " · ".join(x for x in (ago(lr.get("ts")), lr.get("date"), f"{n} {'orden' if n == 1 else 'órdenes'}") if x)
+
+
 def ago(ts):
     try:
         s = (datetime.now() - ts_naive(ts).to_pydatetime()).total_seconds()
@@ -135,7 +143,7 @@ def live():
     c[2].metric("P&L total", pct(cap / INITIAL_CAPITAL - 1) if cap else "—")
     c[3].metric("Drawdown / límite", f"{pct(dd)} / {pct(-MAX_DRAWDOWN_KILL)}")
     c[4].metric("Posiciones abiertas", len(pos))
-    c[5].metric("Última ejecución", ago(lr.get("ts")) if lr else "—")
+    c[5].metric("Última ejecución", run_label(lr))
 
     st.subheader("Capital")
     if s is not None:

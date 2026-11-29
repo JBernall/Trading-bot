@@ -16,7 +16,8 @@ Heartbeat: every exit writes meta.last_run = JSON {ts,date,status,orders,equity,
 (status ok|nothing|kill|mismatch|stale|error), also in dry-run. Equity/cash are converted from the
 account base currency (e.g. GBP) to USD via broker.usd_rate() before guards/plan_day/DB, so `equity` is USD.
 
-Exit codes: 0 ok / nothing to do (non-session day, already processed), 2 kill, 3 reconcile mismatch,
+Exit codes: 0 ok / nothing to do (non-session day, already processed), 1 error (incl. IB gateway unreachable
+in execute mode; heartbeat status=error), 2 kill, 3 reconcile mismatch,
 4 live refused, 5 stale data.
 Pause: the file $BOT_PAUSE_FILE (default ./PAUSE) -> no new entries; exits, stops and TP still managed.
 Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
@@ -44,6 +45,7 @@ from bot import data, indicators, signals
 
 log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
+CLOSE_BUFFER = pd.Timedelta(minutes=15)   # a session counts as complete this long after its (possibly early) close
 
 
 @lru_cache(maxsize=1)
@@ -75,7 +77,9 @@ def expected_session(now: pd.Timestamp) -> pd.Timestamp | None:
     today = pd.Timestamp(now.date())
     if not is_session(today):
         return None
-    return today if now.hour >= 16 else prev_session(today)
+    close = pd.Timestamp(_xnys().session_close(today))
+    close = close.tz_convert(now.tz) if now.tzinfo else close.tz_convert("America/New_York").tz_localize(None)
+    return today if now >= close + CLOSE_BUFFER else prev_session(today)
 
 
 def last_completed_session(now: pd.Timestamp) -> pd.Timestamp:
@@ -112,6 +116,10 @@ def run(args, broker=None) -> int:
     frames = {t: indicators.add_indicators(df, p)
               for t, df in data.load_prices(config.TICKERS, start, force_refresh=True,
                                                    cache_dir=os.environ.get("BOT_CACHE_DIR", "data/cache")).items() if len(df)}
+    # Never trade on an unfinished bar: drop anything dated after the last completed session (live path only).
+    done = last_completed_session(_now())
+    frames = {t: df[df.index <= done] for t, df in frames.items()}
+    frames = {t: df for t, df in frames.items() if len(df)}
     if frames:   # dashboard: latest proxy closes (USD), written on every run that loaded prices
         st.set_meta("last_prices", json.dumps({"date": str(max(df.index[-1] for df in frames.values()).date()),
                                                "prices": {t: float(df["close"].iloc[-1]) for t, df in frames.items()}}))
@@ -363,6 +371,11 @@ def main(argv=None, broker=None) -> int:
         if rc == 0 and hb.get("status") in ("ok", "nothing"):
             _healthcheck()
         return rc
+    except ConnectionError as e:   # IB gateway unreachable after retries: documented exit 1, no traceback
+        hb.update(status="error", message=f"connect failed: {e}")
+        log.error("connect failed: %s", e)
+        notify(f"STOP: {e}")
+        return 1
     except Exception as e:
         hb.update(status="error", message=repr(e))
         notify(f"ERROR live runner: {e!r}")
