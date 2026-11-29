@@ -198,3 +198,11 @@ El objetivo de 50 % anual sigue sin apoyo en ninguna línea.
 - Conclusión: la ventaja es específica del Nasdaq y no está validada como general. **El 50 % anual no está respaldado por ninguna configuración validada.**
 
 Listo para usar: cartera diaria (núcleo pasivo + 20–30 % tendencia en futuros) y experimento intradía MNQ 1× en paper (`INTRADAY_ENABLED=yes`), con salvaguardas revisadas. Nada de apalancamiento ni dinero real sin 6–12 meses de paper que cuadren con el backtest.
+
+### 10.4 Cuenta inicial de 5.000 $ (2026-11-29)
+
+- `INITIAL_CAPITAL = 5000`. Comisión CFD EE. UU. en IBKR UK **verificada**: 0,005 $/acción, mínimo 1 $ por orden.
+- Simulación (`results/report_small_account.md`, 2019–2026): intradía CFD de QQQ 2× ≈ 6,4 %/año, Sharpe 0,61, coste ≈ 9 %/año del capital por el mínimo de 1 $; Lite con mínimo ~1,3 $ ≈ 8,1 %, Sharpe 0,70 (0,36 en 2016–26); SPY comprado una vez 16,0 %; 60/40 10,0 %.
+- Capital mínimo para que lo activo tenga sentido: intradía ~10.000 $ (2×), Lite ~15.000 $.
+- AWS (~35 $/mes) ≈ 8 %/año de 5.000 $: para paper, mejor Docker en local o apagar la instancia cuando no se use.
+- **Recomendación con 5.000 $:** dinero real en pasivo (60/40 o índice global); intradía `QQQ_CFD` solo en paper para medir ejecución; reconsiderar lo activo al superar ~10–15.000 $ con evidencia de paper.
