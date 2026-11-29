@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from bot.intraday.backtest import ORB, NoiseArea, GaoMomentum, Costs, Params, run_backtest, noise_sigma, split_days
-from bot.intraday.data import regular_session
+from bot.intraday.data import regular_session, load_csv
 
 ZERO = Costs(commission_per_share=0.0, slip_bps=0.0)
 
@@ -16,7 +16,7 @@ def make_day(date, closes, opens=None, highs=None, lows=None, interval=5):
     h = np.asarray(highs if highs is not None else np.maximum(o, c) + 0.05, float)
     l = np.asarray(lows if lows is not None else np.minimum(o, c) - 0.05, float)
     return pd.DataFrame(dict(open=o, high=h, low=l, close=c, volume=1000.0,
-                             session=t0.date(), session_close=t0 + pd.Timedelta(minutes=390)), index=idx)
+                             session=t0.date(), session_open=t0, session_close=t0 + pd.Timedelta(minutes=390)), index=idx)
 
 
 def history(n=16, seed=0, start="2025-01-02"):
@@ -109,3 +109,74 @@ def test_regular_session_half_day():
     out = regular_session(df)
     assert out.index[0].strftime("%H:%M") == "09:30" and out.index[-1].strftime("%H:%M") == "12:55"
     assert split_days(out)[0].session_close.iloc[0].hour == 13
+
+
+def test_orb_1min_uses_5min_range():
+    hist, px = history()
+    # 1-min day: first bar down, but 09:30-09:35 range closes up -> long, entry at 09:35 open
+    c = np.r_[px - 0.2, px - 0.1, px + 0.1, px + 0.2, px + 0.3, np.linspace(px + 0.35, px + 2, 385)]
+    day = make_day("2025-02-03", c, opens=np.r_[px, c[:-1]], interval=1)
+    eq, tr = run_backtest(pd.concat(hist + [day]), ORB(interval_min=1, stop_mode="bar_extreme", target_r=10),
+                          costs=ZERO)
+    t = tr.iloc[-1]
+    assert t.side == 1
+    assert t.entry_date.strftime("%H:%M") == "09:35"
+    assert t.risk == pytest.approx(t.qty * (t.entry - day["low"].iloc[:5].min()))   # R from actual fill
+
+
+def test_csv_mixed_offsets(tmp_path):
+    p = tmp_path / "x.csv"
+    p.write_text("datetime,open,high,low,close,volume\n2024-03-08 09:30:00-05:00,1,1,1,1,1\n"
+                 "2024-03-11 09:30:00-04:00,1,1,1,1,1\n")
+    out = regular_session(load_csv(p))
+    assert list(out.index.strftime("%m-%d %H:%M")) == ["03-08 09:30", "03-11 09:30"]
+
+
+def test_csv_naive_utc_with_tz(tmp_path):
+    p = tmp_path / "x.csv"
+    p.write_text("datetime,open,high,low,close,volume\n2024-06-03 13:30:00,1,1,1,1,1\n"
+                 "2024-06-03 19:55:00,1,1,1,1,1\n")
+    out = regular_session(load_csv(p, tz="UTC"))
+    assert list(out.index.strftime("%H:%M")) == ["09:30", "15:55"]
+    assert len(regular_session(load_csv(p))) == 1          # naive read as NY: 19:55 is after close
+
+
+def test_shorts_symmetric():
+    hist, px = history()
+    up = px + np.r_[0.5, np.linspace(0.6, 3, 77)]
+    dn = 2 * px - up
+    _, tu = run_backtest(pd.concat(hist + [make_day("2025-02-03", up, opens=np.r_[px, up[:-1]])]),
+                         GaoMomentum(), costs=ZERO)
+    _, td = run_backtest(pd.concat(hist + [make_day("2025-02-03", dn, opens=np.r_[px, dn[:-1]])]),
+                         GaoMomentum(), costs=ZERO)
+    a, b = tu.iloc[-1], td.iloc[-1]
+    assert a.side == 1 and b.side == -1
+    assert a.gross / a.qty == pytest.approx(b.gross / b.qty) and a.gross > 0
+
+
+def test_daily_loss_limit():
+    hist, px = history()
+    c = np.r_[px + 0.5, np.linspace(px + 0.4, px * 0.9, 77)]             # long, then -10 % drift
+    day = make_day("2025-02-03", c, opens=np.r_[px, c[:-1]])
+    eq, tr = run_backtest(pd.concat(hist + [day]), ORB(risk_frac=1.0, stop_frac=100.0), Params(leverage_cap=1.0), ZERO)
+    t = tr.iloc[-1]
+    assert t.reason == "loss_limit"
+    assert eq.iloc[-1] / eq.iloc[-2] - 1 > -0.04                          # stopped near -3 %, not -10 %
+
+
+def test_missing_open_bar_skips_day():
+    hist, px = history()
+    c = px + np.r_[0.5, np.linspace(0.6, 3, 77)]
+    day = make_day("2025-02-03", c, opens=np.r_[px, c[:-1]]).iloc[1:]   # 09:30 bar missing
+    for strat in (ORB(), NoiseArea(), GaoMomentum()):
+        eq, tr = run_backtest(pd.concat(hist + [day]), strat, costs=ZERO)
+        assert eq.attrs["skipped"] == 1
+        assert not (tr.session == day.session.iloc[0]).any() if len(tr) else True
+
+
+def test_noise_reverses_same_check():
+    nz = NoiseArea()
+    nz.sigma, nz.lev, nz.prev_close = pd.Series(0.01, index=range(400)), 1.0, 100.0
+    nz.day_open = pd.Timestamp("2025-02-03 09:30", tz="America/New_York")
+    bars = make_day("2025-02-03", np.r_[np.full(5, 100.0), 98.0])        # bar ending 10:00, below lower band
+    assert nz.on_bar(bars, dict(side=1, entry=100.0)) == dict(side=-1, lev=1.0, reason="trail")
