@@ -53,6 +53,8 @@ if [ ! -f /etc/trading-bot/app.env ]; then
   cat > /etc/trading-bot/app.env <<'EOF'
 BOT_MODE=${bot_mode}
 BOT_STRATEGY=${bot_strategy}
+# passive mode target weights (proxy tickers; mapped to UCITS when IB_UNIVERSE=ucits)
+PASSIVE_WEIGHTS=SPY:0.6,IEF:0.4
 TRADING_MODE=${trading_mode}
 IB_PORT=${trading_mode == "live" ? "4003" : "4004"}
 BOT_ALLOW_LIVE=no
