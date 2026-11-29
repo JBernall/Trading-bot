@@ -1,8 +1,12 @@
 """Tiny SQLite wrapper over contracts.SCHEMA."""
+import logging
 import sqlite3
 from datetime import datetime
 import pandas as pd
 from bot.contracts import SCHEMA, Position
+
+
+log = logging.getLogger("bot.live")
 
 
 def _now():
@@ -38,11 +42,13 @@ class State:
                 for p in positions if p.qty > 0])
 
     def log_order(self, ticker, side, qty, kind, price=None, status="sent", broker_id=None):
+        log.info("order %s %s %s %s price=%s status=%s id=%s", ticker, side, qty, kind, price, status, broker_id)
         with self.db:
             self.db.execute("INSERT INTO orders (ts,ticker,side,qty,kind,price,status,broker_id) VALUES (?,?,?,?,?,?,?,?)",
                             (_now(), ticker, side, qty, kind, price, status, None if broker_id is None else str(broker_id)))
 
     def log_decision(self, date, ticker, action, detail=""):
+        log.info("decision %s %s %s: %s", _d(date), ticker, action, detail)
         with self.db:
             self.db.execute("INSERT INTO decisions (date,ticker,action,detail) VALUES (?,?,?,?)", (_d(date), ticker, action, detail))
 
@@ -54,5 +60,6 @@ class State:
         return [e for (e,) in self.db.execute("SELECT equity FROM equity ORDER BY date")]
 
     def log_event(self, level, message):
+        log.log(logging.getLevelName(level) if level in ("INFO", "ERROR", "CRITICAL") else logging.INFO, message)
         with self.db:
             self.db.execute("INSERT INTO events (ts,level,message) VALUES (?,?,?)", (_now(), level, message))
