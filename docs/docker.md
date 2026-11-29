@@ -5,7 +5,7 @@
 | `ib-gateway` | `ghcr.io/gnzsnz/ib-gateway:stable`, `TRADING_MODE` paper by default | internal network only (API 4003 live / 4004 paper) |
 | `bot` | our image; `supercronic` runs `deploy/crontab` (weekdays 22:30 runner, 23:30 watchdog, Europe/London) | none |
 | `dashboard` | Streamlit `bot/dashboard.py` | `127.0.0.1:8501` on the host |
-| `caddy` | profile `public`: automatic HTTPS + basic auth for `${DOMAIN}` | 80/443 |
+| `caddy` | profile `public`: automatic HTTPS + basic auth for `${DOMAIN}` | 80 (ACME/redirect, open) / 443 (`allowed_cidrs`) |
 
 All state lives in the named volume `botdata` at `/data`: `bot.db`, `PAUSE`, `KILL`, `cache/`, `results/`. Container logs rotate (json-file, 10 MB x 3 per service). Set `BOTDATA_DIR=/srv/botdata` to bind a host dir instead (it must be writable by uid 1000).
 

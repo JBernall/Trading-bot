@@ -77,7 +77,7 @@ flowchart TD
     F -- sí --> G["Compra límite + stop"]
 ```
 
-**Tendencia alcista** = durante `trend_window` días seguidos: ADX > 14, EMA20 > EMA50, pendientes de EMA20 y EMA50 positivas, y (según variante) EMA50 > EMA124 y CMF > 0,10.
+**Tendencia alcista** = durante `trend_window` días seguidos: ADX > 14, EMA20 > EMA50, pendientes de EMA20 y EMA50 positivas, EMA50 > EMA124 (Mark 3: solo si ADX > 30; Lite: siempre) y, solo en Mark 3, CMF > 0,10.
 
 Hay dos variantes. Por defecto el bot desplegado usa **Lite** (`BOT_STRATEGY=lite`).
 
@@ -85,7 +85,7 @@ Hay dos variantes. Por defecto el bot desplegado usa **Lite** (`BOT_STRATEGY=lit
 |---|---|---|
 | Tendencia: días seguidos | 3 | 3 |
 | ADX mínimo | 14 | 14 |
-| EMA50 > EMA124 | solo si ADX > 30 | no |
+| EMA50 > EMA124 | solo si ADX > 30 | **siempre** (`LITE.adx_for_slow_ema = 0.0`) |
 | CMF > 0,10 (flujo de dinero) | sí | no |
 | Veto RSI > 70 (3 días) | sí | no |
 | Liquidez mínima | 5 M$/día | 5 M$/día |
@@ -207,7 +207,7 @@ flowchart LR
 - **Instancia**: `t4g.medium` (ARM, 4 GB; `t3.medium` si `arch = "x86_64"`), en una zona fija (`availability_zone`, por defecto `eu-west-2a`).
 - **Datos**: volumen EBS cifrado montado en `/srv/botdata` (dentro de los contenedores, `/data`) con `bot.db`, caché y ficheros `PAUSE`/`KILL`; en la misma zona que la instancia y con `prevent_destroy` (para borrarlo hay que quitar esa línea, tras hacer un snapshot); snapshots diarios, se guardan 14.
 - **Configuración**: lo no secreto (`BOT_MODE`, `TRADING_MODE`, `IB_PORT`, `BOT_ALLOW_LIVE`, `HEALTHCHECK_URL`...) en `/etc/trading-bot/app.env`; los secretos en SSM Parameter Store, creados con la CLI (`terraform output set_secret_commands`; Terraform no los gestiona para que no queden en su estado). El servicio `trading-bot` (systemd) los combina en `.env` en cada arranque.
-- **Acceso** por Session Manager: sin SSH y sin puertos de entrada salvo que se configure un dominio; en ese caso `allowed_cidrs` es obligatorio.
+- **Acceso** por Session Manager: sin SSH y sin puertos de entrada salvo que se configure un dominio; en ese caso el 80 se abre a todo internet (certificado ACME y redirección) y el 443 solo a `allowed_cidrs`, que es obligatorio.
 - **Dependencias** fijadas en `requirements.txt`; logs de Docker rotados (10 MB × 3).
 - Alarma de CloudWatch con aviso por email (SNS).
 
@@ -249,4 +249,4 @@ flowchart LR
 | `docker-compose.yml`, `deploy/` | Contenedores, cron, Caddy, `refresh-secrets.sh` |
 | `infra/` | Terraform de AWS |
 
-Nota sobre UCITS: en Europa los ETF de EE. UU. no se pueden comprar como minorista, así que con `IB_UNIVERSE=ucits` cada activo se traduce a su equivalente europeo (p. ej. SPY → CSPX, GLD → SGLN). UNG, DBA y las criptos no tienen equivalente y se omiten. El mapeo está marcado como pendiente de verificar en paper.
+Nota sobre UCITS: en Europa los ETF de EE. UU. no se pueden comprar como minorista, así que con `IB_UNIVERSE=ucits` cada activo se traduce a su equivalente europeo (p. ej. SPY → CSPX, GLD → SGLN). UNG, DBA, FXE, FXY y las criptos no están en `UCITS_MAP` y se omiten. El mapeo está marcado como pendiente de verificar en paper.
