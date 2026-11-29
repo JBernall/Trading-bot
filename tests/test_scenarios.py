@@ -49,3 +49,12 @@ def test_table_and_bootstrap_deterministic():
     t = sc.leverage_table(e, cap=5)
     assert list(t.index) == [1, 2, 3, 5]
     assert sc.bootstrap(e, 2, n=200, seed=7) == sc.bootstrap(e, 2, n=200, seed=7)
+
+
+def test_financing_only_on_borrowed_amount():
+    import numpy as np, pandas as pd
+    from bot.scenarios import lever
+    eq = pd.Series(100 * np.cumprod(np.full(253, 1.0003)), index=pd.bdate_range("2020-01-01", periods=253))
+    # half invested at 2x -> nothing borrowed -> no financing drag vs zero financing
+    assert np.isclose(lever(eq, 2, financing=0.07, exposure=0.5).iloc[-1], lever(eq, 2, financing=0.0, exposure=0.5).iloc[-1])
+    assert lever(eq, 2, financing=0.07, exposure=1.0).iloc[-1] < lever(eq, 2, financing=0.0, exposure=1.0).iloc[-1]

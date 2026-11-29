@@ -27,13 +27,16 @@ def periods_per_year(idx) -> float:
     return 252.0
 
 
-def lever(equity: pd.Series, L: float, financing=config.FINANCING_ANNUAL, cash_rate=0.0) -> pd.Series:
-    """Daily-rebalanced constant leverage L: r_L = L*r - (L-1)*financing/ppy.
-    Equity floored at 0 (ruin is absorbing). cash_rate is earned on idle cash when L < 1."""
+def lever(equity: pd.Series, L: float, financing=config.FINANCING_ANNUAL, cash_rate=0.0, exposure=1.0) -> pd.Series:
+    """Daily-rebalanced constant leverage L: r_L = L*r - borrowed*financing/ppy, borrowed = max(0, L*exposure - 1).
+    `exposure` = strategy's mean gross exposure (fraction of equity invested): only money actually borrowed
+    pays interest. ponytail: mean exposure, not daily; upgrade = per-day gross exposure series.
+    Equity floored at 0 (ruin is absorbing). cash_rate is earned on idle cash."""
     equity = equity.dropna()
     ppy = periods_per_year(equity.index)
     r = equity.pct_change().fillna(0.0)
-    carry = -(L - 1) * financing / ppy if L >= 1 else (1 - L) * cash_rate / ppy
+    used = L * exposure
+    carry = -(used - 1) * financing / ppy if used >= 1 else (1 - used) * cash_rate / ppy
     rl = L * r + carry
     rl.iloc[0] = 0.0
     growth = np.maximum(1 + rl.to_numpy(), 0.0)
@@ -104,11 +107,11 @@ def load_equity(path, column=None) -> pd.Series:
     return df[column].dropna().rename(column)
 
 
-def report(eq, label, levels=(1, 2, 3, 5, 8, 10), target=0.5):
-    tab = leverage_table(eq, levels)
-    tgt = leverage_for_target(eq, target)
+def report(eq, label, levels=(1, 2, 3, 5, 8, 10), target=0.5, **kw):
+    tab = leverage_table(eq, levels, **kw)
+    tgt = leverage_for_target(eq, target, **kw)
     mc_L = tgt["L"] or tgt["L_at_max"]
-    mc = bootstrap(eq, mc_L)
+    mc = bootstrap(eq, mc_L, **kw)
     fmt = tab.copy()
     for c in ("cagr", "vol", "max_dd", "worst_12m", "pct_12m_ge_50"):
         fmt[c] = (fmt[c] * 100).map("{:.1f}%".format)
@@ -132,10 +135,13 @@ def main(argv=None):
     ap.add_argument("--label", default=None)
     ap.add_argument("--column", default=None)
     ap.add_argument("--target", type=float, default=0.5)
+    ap.add_argument("--exposure", type=float, default=1.0, help="mean gross exposure of the strategy (e.g. 0.63)")
+    ap.add_argument("--financing", type=float, default=config.FINANCING_ANNUAL, help="annual borrowing rate")
     a = ap.parse_args(argv)
     eq = load_equity(a.equity, a.column)
     label = a.label or os.path.splitext(os.path.basename(a.equity))[0]
-    text, tab = report(eq, label, target=a.target)
+    text, tab = report(eq, label, target=a.target, exposure=a.exposure, financing=a.financing)
+    text += f"\nAssumptions: mean gross exposure {a.exposure:.2f}, borrowing rate {a.financing:.1%}/yr on borrowed amount only."
     os.makedirs("results", exist_ok=True)
     with open(f"results/scenarios_{label}.md", "w") as fh:
         fh.write(text + "\n")
