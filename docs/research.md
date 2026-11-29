@@ -51,7 +51,7 @@ MGC 10 oz (~$1.5–2.5k) · MCL 100 bbl (~$0.6–0.9k) · MES $5×idx (~$1.5–2
 `auto_adjust=True` default; multi-ticker download → MultiIndex (Price, Ticker); batch + cache, back off on YFRateLimitError.
 
 ## Going live at IBKR (checklist)
-1. Open an IBKR **paper** account (DU…); run IB Gateway, API enabled, port **4002** (paper). `IB_PORT`, `IB_HOST`, `IB_CLIENT_ID` override.
+1. Open an IBKR **paper** account (DU…); run IB Gateway, API enabled, port **4002** (paper) for a local IB Gateway install (7497 for TWS). The Docker image (`ghcr.io/gnzsnz/ib-gateway`) uses **4004** paper / **4003** live on the internal network (see `docs/docker.md`). `IB_PORT`, `IB_HOST`, `IB_CLIENT_ID` override.
 2. EU retail: `export IB_UNIVERSE=ucits` (default `us` trades the US proxies, blocked by PRIIPs/KID). UNG/DBA/crypto are skipped.
 3. Verify every row of `UCITS_MAP` in `bot/live/broker.py` with IB contract search in paper: symbol, exchange (LSEETF/IBIS2), currency (USD vs GBP/GBX vs EUR). Fix the map; it is UNVERIFIED.
 4. Market data: subscribe to LSE (UK) and Xetra/IBIS real-time or at least delayed data, else the broker can't price instruments and skips orders.

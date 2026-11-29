@@ -8,7 +8,7 @@ Guía para los propietarios del bot. No hace falta ser programador: sigue los pa
 
 ## 0. Qué vas a montar
 
-Un servidor pequeño en Amazon Web Services (AWS, región Londres `eu-west-2`) que funciona 24 horas. Dentro corren tres piezas en Docker: **IB Gateway** (la conexión con tu cuenta de Interactive Brokers UK), el **bot** (se ejecuta solo de lunes a viernes a las 22:30 hora de Londres, después del cierre de EE. UU.) y un **panel web** para ver capital, posiciones y actividad. El servidor no tiene puertos abiertos a internet: entras con AWS Session Manager. Las contraseñas se guardan cifradas en AWS Parameter Store. Los avisos llegan por Telegram.
+Un servidor pequeño en Amazon Web Services (AWS, región Londres `eu-west-2`) que funciona 24 horas. Dentro corren tres piezas en Docker: **IB Gateway** (la conexión con tu cuenta de Interactive Brokers UK), el **bot** (se ejecuta solo de lunes a viernes a las 22:30 hora de Londres, después del cierre de EE. UU.) y un **panel web** para ver capital, posiciones y actividad. El servidor no tiene puertos abiertos a internet: entras con AWS Session Manager. Las contraseñas se guardan cifradas en AWS Parameter Store y la configuración normal en `/etc/trading-bot/app.env` dentro del servidor. Los avisos llegan por Telegram, incluido un vigilante que avisa si un día el bot no se ejecutó.
 
 **Tiempo estimado:** 1–2 horas de trabajo tuyo, más 1–3 días de espera de IBKR (aprobación de cuenta y suscripciones de datos).
 
@@ -161,7 +161,7 @@ git push -u origin main
    - Copia el token (`github_pat_...`).
    - En el paso 5 usarás `repo_url = "https://x-access-token:<TOKEN>@github.com/<tu-usuario>/Trading-bot.git"`.
 
-   **Ojo:** el token queda guardado en el estado de Terraform (`infra/terraform.tfstate`), en los datos de arranque del servidor y en `/opt/trading-bot/.git/config`. Por eso debe ser de **solo lectura y de un solo repositorio**. No subas nunca `terraform.tfvars` ni `terraform.tfstate` a GitHub.
+   **Ojo:** el token queda guardado en el estado de Terraform (`infra/terraform.tfstate`), en los datos de arranque del servidor (*user data*, visibles para quien tenga acceso a tu cuenta AWS) y en `/opt/trading-bot/.git/config`. Por eso debe ser de **solo lectura y de un solo repositorio**. No subas nunca `terraform.tfvars` ni `terraform.tfstate` a GitHub.
 
 (Alternativa sin token: repositorio público. No lo recomendamos.)
 
@@ -186,9 +186,17 @@ bot_strategy = "lite"
 bot_mode     = "dry-run"
 trading_mode = "paper"
 ib_universe  = "ucits"
-# arch       = "x86_64"   # solo si IB Gateway no arranca en arm64
+# availability_zone = "eu-west-2a"  # por defecto; servidor y disco de datos viven aquí. NO lo cambies después.
+# arch          = "x86_64"             # solo si IB Gateway no arranca en arm64
+# domain        = "bot.ejemplo.com"    # opcional: panel público con HTTPS
+# allowed_cidrs = ["<tu-ip>/32"]       # OBLIGATORIO si pones domain
 EOF
 ```
+
+Notas:
+- `bot_mode` solo admite `dry-run` o `execute`; `trading_mode` solo `paper` o `live`.
+- Si pones `domain`, Terraform **exige** `allowed_cidrs` (las IP que pueden ver el panel). `0.0.0.0/0` (todo internet) solo se acepta añadiendo `allow_world = true`. Sin `domain` no se abre ningún puerto.
+- Estos valores solo se usan **la primera vez** que arranca el servidor (se copian a `/etc/trading-bot/app.env`). Después, la configuración se cambia en ese fichero (paso 8.5).
 
 3. Inicializa:
 
@@ -204,7 +212,7 @@ terraform init
 terraform plan
 ```
 
-**Qué deberías ver:** unos ~20 recursos a crear (`to add`), **0 to destroy**.
+**Qué deberías ver:** unos ~18 recursos a crear (`to add`), **0 to destroy**.
 
 5. Crea todo:
 
@@ -214,19 +222,21 @@ terraform apply
 
 Escribe `yes`. Tarda 2–5 minutos.
 
-**Qué crea:** una instancia EC2 `t4g.medium` (ARM, 4 GB) sin SSH; un disco de sistema de 20 GB y un disco de datos de 10 GB (base de datos del bot); copias diarias del disco de datos (se guardan 14); los parámetros de secretos en Parameter Store (con valor `CHANGE_ME`); un rol IAM para Session Manager; una alarma de CloudWatch si el servidor deja de responder, con aviso por email (SNS). Si pusiste `alert_email`, **confirma el correo que te manda AWS**.
+**Qué crea:** una instancia EC2 `t4g.medium` (ARM, 4 GB) sin SSH; un disco de sistema de 20 GB y un disco de datos de 10 GB (base de datos del bot), los dos en la misma zona fija (`availability_zone`), con el disco de datos protegido contra borrado; copias diarias del disco de datos (se guardan 14); un rol IAM para Session Manager; una alarma de CloudWatch si el servidor deja de responder, con aviso por email (SNS). Si pusiste `alert_email`, **confirma el correo que te manda AWS**.
+
+**Terraform ya no crea los secretos** (así sus valores no quedan en el fichero de estado). Los creas tú en el paso 6. Hasta entonces el servicio del bot **se niega a arrancar**: es lo esperado.
 
 ---
 
 ## 6. Secretos en Parameter Store
 
-1. Muestra los comandos exactos:
+1. Muestra los comandos exactos (desde `infra`):
 
 ```bash
 terraform output set_secret_commands
 ```
 
-2. Ejecuta uno por secreto, sustituyendo `REPLACE_ME`. **Empieza la línea con un espacio** para que no se guarde en el historial:
+2. Ejecuta uno por secreto, sustituyendo el valor. **Empieza la línea con un espacio** para que no se guarde en el historial. Los valores no pueden contener comillas simples (`'`) ni saltos de línea.
 
 ```bash
  aws ssm put-parameter --overwrite --type SecureString --region eu-west-2 --name /trading-bot/TWS_USERID --value '<usuario-paper>'
@@ -244,35 +254,41 @@ terraform output set_secret_commands
  aws ssm put-parameter --overwrite --type SecureString --region eu-west-2 --name /trading-bot/TELEGRAM_CHAT_ID --value '<chat-id>'
 ```
 
-```bash
- aws ssm put-parameter --overwrite --type SecureString --region eu-west-2 --name /trading-bot/DASH_PASS_HASH --value 'no-usado'
-```
+`TWS_USERID` y `TWS_PASSWORD` son obligatorios; los de Telegram, opcionales (pero muy recomendados: sin ellos no hay avisos). `DASH_PASS_HASH` solo hace falta (y entonces es obligatorio) si pusiste `domain`: es el hash bcrypt de la contraseña del panel (ver `docs/docker.md`).
 
-(`DASH_PASS_HASH` solo se usa con dominio público; sin dominio pon cualquier texto.)
-
-3. **Aplicar los secretos.** El servidor ya arrancó con `CHANGE_ME`. Un simple reinicio **no** vuelve a leerlos: hay que regenerar el fichero `.env` relanzando el script de arranque. Abre una consola en el servidor:
+3. **Aplicar los secretos.** Abre una consola en el servidor:
 
 ```bash
 $(terraform output -raw shell_command)
 ```
 
-Dentro del servidor:
+Dentro del servidor, reinicia el servicio (cada arranque vuelve a leer los secretos de Parameter Store; reiniciar el servidor entero no hace falta):
 
 ```bash
-sudo /var/lib/cloud/instance/scripts/part-001
+sudo systemctl restart trading-bot
 ```
+
+Comprueba el registro:
 
 ```bash
-cd /opt/trading-bot && sudo docker compose up -d
+sudo journalctl -u trading-bot -n 50
 ```
 
-**Qué deberías ver:** sin errores; al final, contenedores `ib-gateway`, `bot` y `dashboard` en marcha. Comprueba:
+**Qué deberías ver:** `refresh-secrets: ok: .env and secrets refreshed from SSM`. Si ves `REFUSING to start: SSM parameter(s) still CHANGE_ME or unreadable: ...`, falta algún secreto obligatorio: créalo y repite el reinicio. Si ves `REFUSING to start: /srv/botdata is not the mounted data volume`, el disco de datos no está montado: no sigas y pide ayuda técnica.
+
+4. Comprueba los contenedores:
+
+```bash
+cd /opt/trading-bot
+```
 
 ```bash
 sudo docker compose ps
 ```
 
-Los tres deben salir `Up` (el panel, `healthy`). Escribe `exit` para salir.
+Los tres (`ib-gateway`, `bot`, `dashboard`) deben salir `Up` (el panel, `healthy`). Escribe `exit` para salir.
+
+> **Seguridad:** si tu servidor arrancó alguna vez con la versión antigua del script de arranque (anterior a la revisión de seguridad), los secretos pudieron quedar escritos en registros del servidor y de AWS. Cambia la contraseña de IBKR y el token de Telegram (`/revoke` en BotFather), guárdalos de nuevo (paso 6.2) y sustituye la instancia.
 
 ---
 
@@ -286,7 +302,13 @@ $(terraform output -raw dashboard_port_forward_command)
 
 Deja esa ventana abierta y abre en el navegador **http://localhost:8501**.
 
-**Qué muestra:** estado de la última ejecución (fecha, modo, estrategia, nº de órdenes, errores), capital y drawdown frente al límite, curva de capital, posiciones abiertas con stops, registro de actividad y decisiones, y un botón **Controles → KILL** que para el bot (crea el fichero de parada). Para cerrar, `Ctrl+C` en la ventana del túnel.
+**Qué muestra:** estado de la última ejecución (fecha, modo, estrategia, nº de órdenes, errores), capital y drawdown frente al límite, curva de capital, posiciones abiertas con stops, registro de actividad y decisiones. En la barra lateral, **Controles** (cada botón pide marcar antes una casilla de confirmación):
+
+- **⏸️ Pausar (sin nuevas entradas)**: el bot deja de abrir posiciones, pero sigue gestionando salidas, stops y take-profits. El estado pasa a **Pausado**.
+- **🛑 Cerrar todo y parar**: en la **próxima ejecución** (22:30 Londres) cancela todas las órdenes, **vende a mercado todas las posiciones** y se queda parado. El estado pasa a **Parado**.
+- **▶️ Reanudar**: quita la pausa o la parada.
+
+Para cerrar, `Ctrl+C` en la ventana del túnel.
 
 ---
 
@@ -306,23 +328,23 @@ sudo -i
 cd /opt/trading-bot
 ```
 
-### 8.1 Simulación (dry-run): no envía nada a IBKR
+### 8.1 Simulación (dry-run): no habla con IBKR
 
 ```bash
 docker compose exec bot python -m bot.live.runner --dry-run --strategy lite --db /data/bot.db
 ```
 
-**Qué deberías ver:** líneas de log y al final `last_run {"status": ..., "mode": "dry-run", ...}`. Las órdenes aparecen como `dry-run`.
+**Qué deberías ver:** líneas de log y al final `last_run {"status": ..., "mode": "dry-run", ...}`. El dry-run usa un broker **simulado**: no se conecta a IB Gateway, así que **no comprueba** ni la conexión ni la cuenta.
 
-### 8.2 Paper: envía órdenes a la cuenta paper (DU...)
+### 8.2 Cuenta paper: envía órdenes a la cuenta paper (DU...)
 
 ```bash
 docker compose exec bot python -m bot.live.runner --execute --strategy lite --db /data/bot.db
 ```
 
-**Qué deberías ver:** `connected to IB ib-gateway:4004` y, si toca operar, órdenes `sent`. Compruébalas en TWS / Client Portal de la cuenta paper. El bot se niega a ejecutar si la cuenta no empieza por `DU` (código 4): es una protección.
+**Qué deberías ver:** `connected to IB ib-gateway:4004` y, si toca operar, órdenes `sent`. Compruébalas en TWS / Client Portal de la cuenta paper. El bot se niega (código 4) si la cuenta no empieza por `DU`: es una protección.
 
-Nota: si el día ya se procesó, verás `already processed` y no hace nada (es normal).
+Nota: si el día ya se procesó, verás `already processed` y no hace nada; en festivos de la bolsa de Nueva York (NYSE) verás `not a US session`. Es normal.
 
 ### 8.3 Ver el código de salida
 
@@ -332,11 +354,13 @@ echo $?
 
 | Código | Significado |
 |---|---|
-| 0 | Correcto (o nada que hacer: fin de semana / festivo / ya procesado) |
-| 2 | **KILL**: fichero de parada o límite de pérdida/drawdown. Ha cancelado y cerrado todo |
+| 0 | Correcto (o nada que hacer: fin de semana / festivo NYSE / ya procesado) |
+| 2 | **Parada (KILL)**: fichero de parada o límite de pérdida/drawdown. Ha cancelado y cerrado todo |
 | 3 | **Descuadre**: las posiciones del bot no coinciden con las de IBKR. Para |
-| 4 | **Rechazado por seguridad**: `--execute` contra cuenta o puerto real sin `--i-understand-live` |
+| 4 | **Rechazado por seguridad**: configuración inválida (p. ej. `BOT_MODE` distinto de `dry-run`/`execute`), cuenta no `DU`, o intento de operar en real sin cumplir todas las condiciones del paso 10 |
 | 5 | **Datos obsoletos**: la última vela no es la última sesión. Para |
+
+Todo rechazo queda registrado en el panel (última ejecución) y se avisa por Telegram.
 
 ### 8.4 Logs
 
@@ -349,56 +373,85 @@ docker compose logs --tail=200 ib-gateway
 ```
 
 ```bash
+journalctl -u trading-bot -n 100
+```
+
+```bash
 cat /var/log/trading-bot-init.log
 ```
 
-(el último es el registro del primer arranque del servidor).
+(el penúltimo muestra los arranques del servicio y la lectura de secretos; el último es el registro del primer arranque del servidor, sin secretos).
 
-### 8.5 Activar las ejecuciones automáticas en paper
-Por defecto el cron corre en `dry-run`. Para que opere solo en paper, cambia en `/opt/trading-bot/.env` la línea a `BOT_MODE=execute` y aplica:
+### 8.5 Activar las ejecuciones automáticas en la cuenta paper
+Por defecto el cron corre en `dry-run` (simulado, sin IBKR). La configuración no secreta está en `/etc/trading-bot/app.env`. **No** edites `/opt/trading-bot/.env`: se regenera en cada arranque. Abre el fichero:
 
 ```bash
-docker compose up -d
+nano /etc/trading-bot/app.env
 ```
 
-(Hazlo también en `terraform.tfvars` con `bot_mode = "execute"` para que no se pierda si se recrea el servidor; ojo: cambiar variables de Terraform **reemplaza** la instancia, el disco de datos se conserva.)
+Cambia la línea a `BOT_MODE=execute` y deja `TRADING_MODE=paper` e `IB_PORT=4004`. Guarda (`Ctrl+O`, `Enter`, `Ctrl+X`) y aplica:
+
+```bash
+systemctl restart trading-bot
+```
+
+En ese fichero también puedes poner `HEALTHCHECK_URL=<url>` (por ejemplo de healthchecks.io): el bot visita esa dirección tras cada ejecución correcta, y ese servicio te avisa si un día no llega (por ejemplo, si el servidor está caído).
 
 ---
 
 ## 9. Operación diaria y semanal
 
-- **Cada día (2 min):** abre el panel o mira Telegram. El bot avisa por Telegram de errores, `STOP` y `KILL SWITCH`. Ausencia de avisos no garantiza que corriera: comprueba en el panel que la fecha de la última ejecución es la de ayer.
+- **Cada día (2 min):** abre el panel o mira Telegram. El bot avisa de errores, `STOP` y `KILL SWITCH`. Además, a las **23:30 (Londres) de lunes a viernes** un vigilante (*watchdog*) comprueba que la ejecución de las 22:30 se hizo y terminó bien; si no, manda un aviso `WATCHDOG: ...` por Telegram.
+- **Festivos:** el bot usa el calendario de la bolsa de Nueva York (NYSE); en festivos no opera y no lo cuenta como error.
 - **Cada semana:** revisa posiciones del panel contra las de IBKR.
 - **2FA semanal (solo cuenta real):** IB Gateway se reinicia a diario y obliga a volver a iniciar sesión cada semana (domingo). Con cuenta real tendrás que **aprobar la notificación en la app IBKR Mobile**; si no, el bot pierde la conexión. La cuenta paper normalmente no lo pide.
-- **Parar el bot** (desde el panel, botón KILL, o en el servidor):
+- **Pausar** (no abre posiciones nuevas, sigue gestionando las abiertas): botón del panel, o en el servidor:
+
+```bash
+docker compose exec bot touch /data/PAUSE
+```
+
+- **Cerrar todo y parar:** botón del panel, o en el servidor:
 
 ```bash
 docker compose exec bot touch /data/KILL
 ```
 
-En la siguiente ejecución cancela todo, cierra todas las posiciones y se detiene (código 2).
+En la siguiente ejecución cancela todo, vende todas las posiciones y se detiene (código 2). Superar el límite de pérdida diaria o de drawdown crea el mismo fichero.
 
-- **Reanudar:**
+- **Reanudar** (quita pausa y parada): botón del panel, o:
 
 ```bash
-docker compose exec bot rm /data/KILL
+docker compose exec bot rm -f /data/PAUSE /data/KILL
 ```
 
 - **Apagar todo sin cerrar posiciones** (parada técnica):
 
 ```bash
-docker compose down
+systemctl stop trading-bot
 ```
+
+(Para volver a encenderlo: `systemctl start trading-bot`.)
 
 - **Actualizar el código:**
 
 ```bash
-cd /opt/trading-bot && git pull
+cd /opt/trading-bot
 ```
 
 ```bash
-docker compose up -d --build
+git pull
 ```
+
+```bash
+install -m 700 deploy/refresh-secrets.sh bin/refresh-secrets.sh
+```
+
+```bash
+systemctl restart trading-bot
+```
+
+(El reinicio vuelve a leer los secretos, reconstruye la imagen y recrea los contenedores.)
 
 ---
 
@@ -408,18 +461,19 @@ docker compose up -d --build
 
 **Criterios mínimos (PLAN.md §7):**
 1. Fase 2 superada por la variante que se va a usar (Sharpe fuera de muestra ≥ 0,8, ≥200 operaciones, estable con parámetros ±20 %, bate a las referencias).
-2. **≥3 meses** de paper con desviación pequeña y explicable frente al backtest del mismo periodo.
-3. **Cero errores operativos en el último mes** (sin códigos 3/5 no explicados, sin descuadres).
+2. **≥3 meses** en la cuenta paper (`BOT_MODE=execute` + `TRADING_MODE=paper`) con desviación pequeña y explicable frente al backtest del mismo periodo. El dry-run **no cuenta**: no habla con IBKR.
+3. **Cero errores operativos en el último mes** (sin códigos 3/4/5 no explicados, sin descuadres, sin avisos del watchdog).
 4. Todos los tickers del paso 1.6 verificados.
 5. Empezar con capital que se pueda perder entero, **sin apalancamiento**, durante ≥3 meses (Fase 4).
 
+**Operar en real exige las cuatro cosas a la vez:** `BOT_MODE=execute`, `TRADING_MODE=live`, `IB_PORT=4003` y `BOT_ALLOW_LIVE=yes`. Cualquier combinación incoherente se rechaza (código 4) y avisa.
+
 **Checklist exacta de cambios:**
-1. Secretos con el **usuario y contraseña reales** (`/trading-bot/TWS_USERID`, `/trading-bot/TWS_PASSWORD`) y regenerar `.env` como en el paso 6.3.
-2. En `/opt/trading-bot/.env`: `TRADING_MODE=live` y **`IB_PORT=4003`** (puerto real; con 4004 no conectará a la cuenta real). Mantén `BOT_MODE=dry-run`. Aplica con `docker compose up -d`, aprueba el 2FA en IBKR Mobile y comprueba con un dry-run manual (paso 8.1) que conecta y hay datos.
-3. Cambiar a `BOT_MODE=execute` (el valor correcto es `execute`, no `live`).
-4. Añadir `--i-understand-live`: el runner rechaza (código 4) cualquier cuenta que no sea `DU...` o cualquier puerto no paper sin esa opción. El cron (`deploy/crontab`) **no** la incluye, así que hay que añadirla a la línea del cron y reconstruir (`docker compose up -d --build`).
-5. Confirma que llegan los avisos de Telegram y que sabes usar el KILL.
-6. Recomendado: pon un límite de capital pequeño en la cuenta real (la que se pueda perder).
+1. Guarda el **usuario y contraseña reales** en `/trading-bot/TWS_USERID` y `/trading-bot/TWS_PASSWORD` (paso 6.2).
+2. En `/etc/trading-bot/app.env` pon `TRADING_MODE=live`, `IB_PORT=4003` y **`BOT_MODE=dry-run`** (de momento). Aplica con `systemctl restart trading-bot`, aprueba el 2FA en IBKR Mobile y comprueba en `docker compose logs ib-gateway` que el gateway inicia sesión.
+3. En el mismo fichero cambia a `BOT_MODE=execute` y `BOT_ALLOW_LIVE=yes`. Aplica con `systemctl restart trading-bot`.
+4. Confirma que llegan los avisos de Telegram (y el watchdog de las 23:30) y que sabes usar Pausar y Cerrar todo.
+5. Recomendado: pon un límite de capital pequeño en la cuenta real (la que se pueda perder).
 
 ---
 
@@ -427,23 +481,27 @@ docker compose up -d --build
 
 | Síntoma | Causa probable | Arreglo |
 |---|---|---|
-| `IB connect 1/10 ... failed` en logs del bot | IB Gateway aún arrancando, credenciales mal o `CHANGE_ME` en `.env` | Espera 2–3 min; `docker compose logs ib-gateway`; revisa secretos y repite el paso 6.3 |
-| Gateway se queda esperando login / se reinicia en bucle | 2FA sin aprobar (cuenta real) o usuario real en vez del paper | Aprueba en IBKR Mobile; comprueba que usas el usuario paper con `TRADING_MODE=paper` |
-| Gateway no arranca en el servidor ARM | Imagen sin soporte arm64 | `arch = "x86_64"` en `terraform.tfvars` y `terraform apply` (reemplaza la instancia; disco de datos se conserva) |
+| `journalctl` dice `REFUSING to start: ... CHANGE_ME or unreadable` | Falta un secreto obligatorio | Paso 6.2 y `sudo systemctl restart trading-bot` |
+| `journalctl` dice `REFUSING to start: ... not the mounted data volume` | El disco de datos no está montado | No fuerces el arranque; pide ayuda técnica |
+| `IB connect 1/10 ... failed` en logs del bot | IB Gateway aún arrancando o credenciales mal | Espera 2–3 min; `docker compose logs ib-gateway`; revisa secretos (paso 6) |
+| Gateway se queda esperando login / se reinicia en bucle | 2FA sin aprobar (cuenta real) o usuario real con `TRADING_MODE=paper` | Aprueba en IBKR Mobile; usa el usuario paper con `TRADING_MODE=paper` |
+| Gateway no arranca en el servidor ARM | Imagen sin soporte arm64 | `arch = "x86_64"` en `terraform.tfvars` y `terraform apply` (reemplaza la instancia; el disco de datos se conserva) |
 | Código **5**, aviso `STOP: stale data` | Yahoo Finance no ha publicado aún la vela del día, o falla la descarga | Vuelve a lanzarlo más tarde (paso 8.2). Si se repite varios días, revisar la fuente de datos |
-| Código **3**, `DB vs broker mismatch` | Alguien operó a mano en la cuenta, o una orden se ejecutó parcialmente | No operes a mano en la cuenta del bot. Compara panel e IBKR; corrige a mano posiciones o la base de datos con ayuda técnica antes de reanudar |
-| Código **2**, `KILL SWITCH` | Fichero KILL o límite de pérdida diaria/drawdown superado | Revisa qué pasó. Para reanudar: `docker compose exec bot rm /data/KILL` |
-| Código **4**, `refused` | `--execute` contra cuenta no `DU` o puerto real | En paper: revisa usuario paper e `IB_PORT=4004`. En real: ver paso 10 |
-| Log dice que no puede cualificar un contrato / ticker | Símbolo, mercado o divisa de `UCITS_MAP` incorrectos, o falta permiso de trading | Verifica la fila en el buscador de contratos (paso 1.6) y pide corregir el mapa; revisa permisos (1.4) |
+| Código **3**, `DB vs broker mismatch` | Alguien operó a mano en la cuenta, o una orden se ejecutó parcialmente | No operes a mano en la cuenta del bot. Compara panel e IBKR; corrige con ayuda técnica antes de reanudar |
+| Código **2**, `KILL SWITCH` | Fichero KILL o límite de pérdida diaria/drawdown superado | Revisa qué pasó. Para reanudar: botón ▶️ Reanudar o `docker compose exec bot rm -f /data/KILL` |
+| Código **4**, `refused` | `BOT_MODE` inválido, cuenta no `DU`, o configuración de real incompleta/incoherente | En paper: usuario paper, `TRADING_MODE=paper`, `IB_PORT=4004`. En real: paso 10 |
+| Aviso `WATCHDOG: ...` a las 23:30 | La ejecución de las 22:30 no se hizo o falló | Mira el panel y `docker compose logs --tail=200 bot` |
+| Log dice que no puede cualificar un contrato / ticker | Símbolo, mercado o divisa de `UCITS_MAP` incorrectos, o falta permiso de trading | Verifica la fila (paso 1.6) y pide corregir el mapa; revisa permisos (1.4) |
 | Órdenes omitidas por falta de precio | Sin suscripción de datos LSE/Xetra, o no compartida con la cuenta paper | Suscríbete (1.5) y activa compartir datos con paper (1.2) |
 | El panel no abre en localhost:8501 | Túnel cerrado o falta el plugin | Reabre el comando del paso 7; instala `session-manager-plugin` |
 | `git clone` falla en `/var/log/trading-bot-init.log` | Repo privado sin token o token caducado | Paso 4: token de solo lectura en `repo_url` y `terraform apply` |
+| `terraform plan` falla pidiendo `allowed_cidrs` | Pusiste `domain` sin lista de IP | Añade `allowed_cidrs = ["<tu-ip>/32"]` |
 
 ---
 
 ## 12. Desmontar todo
 
-1. Para el bot y, si es cuenta real, cierra posiciones (KILL, paso 9).
+1. Para el bot y, si es cuenta real, cierra posiciones (Cerrar todo y parar, paso 9) y espera a la ejecución siguiente.
 2. Haz una copia final del disco de datos:
 
 ```bash
@@ -452,7 +510,8 @@ aws ec2 create-snapshot --region eu-west-2 --description "trading-bot final" --v
 
 **Qué deberías ver:** un JSON con `"SnapshotId": "snap-..."` y `"State": "pending"`.
 
-3. Borra la infraestructura (desde `infra`):
+3. El disco de datos está protegido (`prevent_destroy = true`), así que `terraform destroy` falla a propósito. Abre `infra/main.tf`, busca el recurso `aws_ebs_volume.data` y borra la línea `prevent_destroy = true`.
+4. Borra la infraestructura (desde `infra`):
 
 ```bash
 terraform destroy
@@ -460,4 +519,24 @@ terraform destroy
 
 Escribe `yes`.
 
-4. Las copias (snapshots) **siguen existiendo y cobrándose** (céntimos al mes). Bórralas en la consola EC2 → *Snapshots* cuando ya no las quieras. Revoca también el token de GitHub y la clave de acceso de AWS si no los vas a usar.
+5. Borra los secretos (Terraform no los gestiona), uno por uno:
+
+```bash
+aws ssm delete-parameter --region eu-west-2 --name /trading-bot/TWS_USERID
+```
+
+```bash
+aws ssm delete-parameter --region eu-west-2 --name /trading-bot/TWS_PASSWORD
+```
+
+```bash
+aws ssm delete-parameter --region eu-west-2 --name /trading-bot/TELEGRAM_TOKEN
+```
+
+```bash
+aws ssm delete-parameter --region eu-west-2 --name /trading-bot/TELEGRAM_CHAT_ID
+```
+
+(y `/trading-bot/DASH_PASS_HASH` si lo creaste).
+
+6. Las copias (snapshots) **siguen existiendo y cobrándose** (céntimos al mes). Bórralas en la consola EC2 → *Snapshots* cuando ya no las quieras. Revoca también el token de GitHub y la clave de acceso de AWS si no los vas a usar.

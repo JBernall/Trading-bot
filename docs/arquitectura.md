@@ -21,7 +21,7 @@ La misma función de decisión (`plan_day` en `bot/signals.py`) se usa en el bac
 
 ## 2. El ciclo diario
 
-`deploy/crontab` lanza el runner **de lunes a viernes a las 22:30 (hora de Londres)**, cuando el mercado de EE. UU. ya ha cerrado.
+`deploy/crontab` (supercronic dentro del contenedor `bot`, `TZ=Europe/London`) lanza el runner **de lunes a viernes a las 22:30 (hora de Londres)**, cuando el mercado de EE. UU. ya ha cerrado, y el **watchdog a las 23:30**. Los festivos se detectan con el calendario oficial de la NYSE (`exchange_calendars`, XNYS): en un día sin sesión el runner termina sin hacer nada (`not a US session`).
 
 ```mermaid
 sequenceDiagram
@@ -31,18 +31,23 @@ sequenceDiagram
     participant IB as IBKR
     participant DB as SQLite
     participant T as Telegram
+    participant W as Watchdog 23:30
     Cron->>R: python -m bot.live.runner
+    R->>R: valida BOT_MODE / TRADING_MODE / IB_PORT / BOT_ALLOW_LIVE
+    R->>R: ¿sesión NYSE? (calendario XNYS)
     R->>Y: descarga ~400 días de precios
-    R->>R: ¿datos del último día hábil? ¿ya procesado?
+    R->>R: ¿datos de la última sesión? ¿ya procesado?
     R->>IB: cuenta paper (DU)? fichero KILL?
     R->>IB: patrimonio, caja, posiciones
     R->>R: kill switch (pérdida diaria / drawdown)
     R->>R: reconciliación BD vs broker
     R->>R: plan_day + guardas de órdenes
-    R->>IB: salidas, nuevos stops, compras límite
-    R->>DB: órdenes, decisiones, patrimonio
+    R->>IB: salidas, nuevos stops, compras límite (sin compras si hay PAUSE)
+    R->>DB: órdenes, decisiones, patrimonio, latido last_run
     R->>T: resumen del día
     Note over DB: El panel lee bot.db
+    W->>DB: lee last_run
+    W-->>T: aviso si no corrió o falló
 ```
 
 **Convenio de tiempos** (`bot/contracts.py`): el bot decide **después del cierre del día D** usando solo datos hasta D, y las órdenes se ejecutan **el día D+1**:
@@ -50,6 +55,8 @@ sequenceDiagram
 - Compras: orden límite válida para D+1; se llena si el precio baja hasta el límite.
 - Salidas técnicas detectadas en D: venta a mercado en la apertura de D+1.
 - Stops: órdenes que quedan en el broker y saltan durante D+1.
+
+Cada salida del runner (también los rechazos) escribe un **latido** (`meta.last_run`: fecha, estado, modo, mensaje) que muestran el panel y el watchdog; tras una ejecución sana, si está definido `HEALTHCHECK_URL`, hace un GET a esa URL (vigilancia externa).
 
 Al día siguiente, el runner revisa qué compras se llenaron (adopta la cantidad real), cancela las que no y registra los stops que saltaron.
 
@@ -146,21 +153,30 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    A["Dry-run por defecto"] --> B["--execute para enviar órdenes"]
-    B --> C["Puerto paper 4004 + cuenta DU"]
-    C --> D["Datos al día y no procesados antes"]
-    D --> E["Kill switch"]
+    S["refresh-secrets: secretos reales y disco montado"] --> A["Dry-run por defecto (broker simulado)"]
+    A --> B["BOT_MODE=execute para enviar órdenes"]
+    B --> C["Real solo con TRADING_MODE=live + IB_PORT=4003 + BOT_ALLOW_LIVE=yes; si no, puerto paper + cuenta DU"]
+    C --> D["Sesión NYSE, datos al día y no procesados antes"]
+    D --> E["Kill switch (fichero KILL o límites)"]
     E --> F["Reconciliación BD vs broker"]
-    F --> G["Guardas de órdenes"]
+    F --> P["PAUSE: sin nuevas entradas"]
+    P --> G["Guardas de órdenes"]
     G --> H["Órdenes enviadas"]
+    H --> W["Watchdog 23:30 + HEALTHCHECK_URL"]
 ```
 
-- **Dry-run por defecto**: sin `--execute` no se envía nada (se simula con `PaperBroker`). En Docker, `BOT_MODE=dry-run`.
-- **Paper**: el gateway arranca en `TRADING_MODE=paper` (puerto 4004). Con cuenta que no empiece por `DU` el bot se niega, salvo `--i-understand-live`.
+- **Arranque seguro** (`deploy/refresh-secrets.sh`, `ExecStartPre` del servicio systemd): en cada `systemctl restart trading-bot` relee los secretos de Parameter Store y regenera `.env`; **se niega a arrancar** los contenedores si algún secreto obligatorio sigue en `CHANGE_ME` o el disco de datos no está montado.
+- **Dry-run por defecto**: `BOT_MODE` solo admite `dry-run` o `execute`. En `dry-run` se simula con `PaperBroker` y **no se habla con IB**. Cualquier otro valor se rechaza (código 4).
+- **Paper vs real**: probar la cuenta paper = `BOT_MODE=execute` + `TRADING_MODE=paper` (puerto 4004). Operar en real exige **las cuatro**: `BOT_MODE=execute`, `TRADING_MODE=live`, `IB_PORT=4003` y `BOT_ALLOW_LIVE=yes`. Con cuenta que no empiece por `DU`, o con combinaciones incoherentes, el bot se niega, lo registra en el latido y avisa por Telegram.
+- **Calendario NYSE**: festivos y medias sesiones de EE. UU. salen de `exchange_calendars` (XNYS), no de "lunes a viernes".
 - **Datos obsoletos**: si el último precio no corresponde a la última sesión de EE. UU., se para y avisa.
 - **Idempotencia**: guarda el último día procesado; relanzar el mismo día no repite órdenes ni duplica compras abiertas.
-- **Kill switch** (`bot/live/guard.py`): pérdida diaria ≥ **5 %**, drawdown ≥ **25 %** desde el máximo, fichero `KILL` presente, o botón "Parar bot" del panel (crea el fichero). Cancela órdenes, vende todo y se detiene hasta borrar `KILL`.
+- **Pausa vs parada total** (ficheros en `/data`):
+  - `PAUSE` (botón "⏸️ Pausar (sin nuevas entradas)"): no abre posiciones nuevas; salidas, stops y take-profits siguen gestionándose. Panel: **Pausado**.
+  - `KILL` (botón "🛑 Cerrar todo y parar", o automático por pérdida diaria ≥ **5 %** o drawdown ≥ **25 %** desde el máximo, `bot/live/guard.py`): en la siguiente ejecución cancela órdenes, vende todo a mercado y se detiene (código 2). Panel: **Parado**.
+  - "▶️ Reanudar" borra ambos ficheros.
 - **Reconciliación**: si la BD y el broker no coinciden en cantidades, se para y avisa.
+- **Watchdog** (`bot/live/watchdog.py`, 23:30 Londres, laborables): avisa por Telegram si el último latido no es de la última sesión NYSE completada o su estado no es `ok`/`nothing`. Opcionalmente, `HEALTHCHECK_URL` permite que un servicio externo avise si el servidor entero cae.
 - **Guardas de órdenes**: máx. **10 órdenes/día**, cada compra ≤ **25 %** del patrimonio, apalancamiento ≤ límite ESMA por clase de activo. Las salidas nunca se bloquean.
 
 ## 7. Infraestructura en AWS Londres
@@ -181,13 +197,18 @@ flowchart LR
     DASH --> EBS
     CAD --> DASH
     EBS --> SNAP["Snapshots diarios (14)"]
-    SSM["Parameter Store (secretos)"] --> EC2
+    SSM["Parameter Store (secretos)"] --> RS["refresh-secrets.sh (systemd)"]
+    APPENV["/etc/trading-bot/app.env"] --> RS
+    RS --> EC2
     SM["Session Manager"] -.acceso.-> EC2
 ```
 
 - **Contenedores**: `ib-gateway` (sin puertos publicados), `bot` (cron con supercronic), `dashboard` (solo en 127.0.0.1) y `caddy` con HTTPS y contraseña, solo si se activa el perfil `public`.
-- **Datos**: volumen EBS cifrado con `bot.db`, caché y fichero `KILL`; snapshots diarios, se guardan 14.
-- **Secretos** en SSM Parameter Store; **acceso** por Session Manager: sin SSH y sin puertos de entrada salvo que se configure un dominio.
+- **Instancia**: `t4g.medium` (ARM, 4 GB; `t3.medium` si `arch = "x86_64"`), en una zona fija (`availability_zone`, por defecto `eu-west-2a`).
+- **Datos**: volumen EBS cifrado montado en `/srv/botdata` (dentro de los contenedores, `/data`) con `bot.db`, caché y ficheros `PAUSE`/`KILL`; en la misma zona que la instancia y con `prevent_destroy` (para borrarlo hay que quitar esa línea, tras hacer un snapshot); snapshots diarios, se guardan 14.
+- **Configuración**: lo no secreto (`BOT_MODE`, `TRADING_MODE`, `IB_PORT`, `BOT_ALLOW_LIVE`, `HEALTHCHECK_URL`...) en `/etc/trading-bot/app.env`; los secretos en SSM Parameter Store, creados con la CLI (`terraform output set_secret_commands`; Terraform no los gestiona para que no queden en su estado). El servicio `trading-bot` (systemd) los combina en `.env` en cada arranque.
+- **Acceso** por Session Manager: sin SSH y sin puertos de entrada salvo que se configure un dominio; en ese caso `allowed_cidrs` es obligatorio.
+- **Dependencias** fijadas en `requirements.txt`; logs de Docker rotados (10 MB × 3).
 - Alarma de CloudWatch con aviso por email (SNS).
 
 ## 8. Backtest y validación
@@ -223,8 +244,9 @@ flowchart LR
 | `bot/live/broker.py` | Conexión IBKR, mapeo a ETF UCITS (LSE/Xetra), conversión de divisa a USD |
 | `bot/live/state.py` | Persistencia en SQLite |
 | `bot/live/alerts.py` | Avisos por Telegram |
-| `bot/dashboard.py` | Panel Streamlit con botón de parada |
-| `docker-compose.yml`, `deploy/` | Contenedores, cron, Caddy |
+| `bot/live/watchdog.py` | Vigilante de las 23:30 (avisa si no hubo ejecución sana) |
+| `bot/dashboard.py` | Panel Streamlit con Pausar / Cerrar todo / Reanudar |
+| `docker-compose.yml`, `deploy/` | Contenedores, cron, Caddy, `refresh-secrets.sh` |
 | `infra/` | Terraform de AWS |
 
 Nota sobre UCITS: en Europa los ETF de EE. UU. no se pueden comprar como minorista, así que con `IB_UNIVERSE=ucits` cada activo se traduce a su equivalente europeo (p. ej. SPY → CSPX, GLD → SGLN). UNG, DBA y las criptos no tienen equivalente y se omiten. El mapeo está marcado como pendiente de verificar en paper.
