@@ -39,6 +39,14 @@ def last_run():
         return {}
 
 
+def meta_json(key, default):
+    m = q(f"SELECT value FROM meta WHERE key='{key}'")
+    try:
+        return json.loads(m.iloc[0, 0]) if len(m) else default
+    except Exception:
+        return default
+
+
 def last_prices() -> dict:
     m = q("SELECT value FROM meta WHERE key='last_prices'")
     try:
@@ -124,24 +132,28 @@ with st.sidebar:
 
 
 def passive_weights(pos, cap):
+    """Weights by instrument market value from broker holdings (meta.passive_state, written by the runner).
+    Unfilled buys are not counted as held."""
     st.subheader("Cartera pasiva: objetivo vs actual")
     try:
-        from bot.passive import BAND, parse_weights
-        w = parse_weights()
-    except Exception as e:
-        st.caption(f"PASSIVE_WEIGHTS no válido: {e}")
+        from bot.passive import BAND
+    except Exception:
+        BAND = 0.05
+    ps = meta_json("passive_state", {})
+    if not ps.get("holdings"):
+        st.caption("Sin estado de la cartera pasiva todavía (se escribe en cada ejecución).")
         return
-    px = last_prices()
-    val = {t: q_ * px.get(t, ep) for t, q_, ep in zip(pos.ticker, pos.qty, pos.entry_price)} if len(pos) else {}
-    if not cap:
-        st.caption("Sin capital registrado todavía.")
-        return
-    t = pd.DataFrame({"ticker": sorted(set(w) | set(val))})
-    t["objetivo %"] = t.ticker.map(w).fillna(0) * 100
-    t["actual %"] = t.ticker.map(val).fillna(0) / cap * 100
+    eq = ps.get("equity_usd") or cap
+    t = pd.DataFrame({"instrumento": list(ps["holdings"])})
+    t["acciones"] = t.instrumento.map(lambda i: ps["holdings"][i].get("shares", 0))
+    t["valor $"] = t.instrumento.map(lambda i: ps["holdings"][i].get("value_usd", 0.0))
+    t["objetivo %"] = t.instrumento.map(ps.get("targets", {})).fillna(0) * 100
+    t["actual %"] = t["valor $"] / eq * 100 if eq else 0.0
     t["desvío %"] = t["actual %"] - t["objetivo %"]
     st.dataframe(t.style.format(precision=1), hide_index=True, width="stretch")
-    st.caption(f"Rebalancea si algún desvío supera ±{BAND:.0%} o en la primera sesión de enero.")
+    st.caption(f"Efectivo: {ps.get('cash_usd', 0):,.0f} $ · datos del {ps.get('date', '—')}"
+               + (" · **rebalanceo en curso** (compras pendientes)" if ps.get("pending_buys") else ""))
+    st.caption(f"Rebalancea si algún desvío supera ±{BAND:.0%} o en la primera ejecución de cada año.")
 
 
 # ---------------- Panel en vivo ----------------
@@ -163,7 +175,10 @@ def live():
     c[0].metric("Capital", f"{cap:,.0f} $" if cap else "—")
     c[1].metric("P&L hoy", f"{hoy:+,.0f} $")
     c[2].metric("P&L total", pct(cap / INITIAL_CAPITAL - 1) if cap else "—")
-    c[3].metric("Drawdown / límite", f"{pct(dd)} / {pct(-MAX_DRAWDOWN_KILL)}")
+    if lr.get("strategy") == "passive":   # no automatic drawdown kill in passive
+        c[3].metric("Drawdown", pct(dd))
+    else:
+        c[3].metric("Drawdown / límite", f"{pct(dd)} / {pct(-MAX_DRAWDOWN_KILL)}")
     c[4].metric("Posiciones abiertas", len(pos))
     c[5].metric("Última ejecución", run_label(lr))
 
@@ -212,13 +227,6 @@ live()
 COST_LIMIT_BP, COST_WINDOW, MNQ_MULT = 0.6, 20, 2.0
 _DETAIL = r"expected=(?P<esperado>[-\d.]+) fill=(?P<ejecutado>[-\d.]+) comm=(?P<comision>[-\d.]+) cost=(?P<coste_bp>[-\d.]+)bp"
 
-
-def meta_json(key, default):
-    m = q(f"SELECT value FROM meta WHERE key='{key}'")
-    try:
-        return json.loads(m.iloc[0, 0]) if len(m) else default
-    except Exception:
-        return default
 
 
 def intraday_badge(hb):

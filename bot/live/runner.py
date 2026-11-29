@@ -21,8 +21,14 @@ in execute mode; heartbeat status=error), 2 kill, 3 reconcile mismatch,
 4 live refused, 5 stale data.
 Pause: the file $BOT_PAUSE_FILE (default ./PAUSE) -> no new entries; exits, stops and TP still managed.
 Passive (BOT_STRATEGY=passive): no indicators/stops/TP; bot.passive.plan_passive rebalances to PASSIVE_WEIGHTS
-(initial buy, then drift > band or first January session); sells at market, buys as marketable limits (close x 1.005),
-no stops; meta.last_rebalance. No automatic daily-loss/drawdown kill (manual KILL file still flattens); PAUSE = no buys.
+(initial buy, then drift > band or first run of each calendar year), sized in the traded instrument's own shares
+and USD price (broker.instrument_quote; UCITS CSPX/IBTM...). Broker holdings are the source of truth (adopted into
+the DB with a warning; no exit 3). Each run cancels open orders on passive tickers and re-plans; tickers outside
+the weights -> status error unless PASSIVE_LIQUIDATE_OTHERS=yes (then they are sold first). Two-phase: sells this
+run, buys next run (meta.passive_pending); buys only up to cash in the instrument currency (no auto FX).
+meta.last_rebalance is set once a re-plan finds nothing left (buys filled); meta.passive_state feeds the dashboard.
+Runs on non-session days use the last completed session. No automatic daily-loss/drawdown kill (KILL file still
+flattens at the next run); PAUSE = no buys.
 Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
 A breach writes the KILL file, so the bot stays stopped until a human deletes it.
 """
@@ -95,11 +101,12 @@ def _whole(q) -> int:
     return int(math.floor(q + 1e-9))
 
 
-def kill(broker, st, reason, execute) -> int:
+def kill(broker, st, reason, execute, passive_mode=False) -> int:
     broker.cancel_all()
-    for t, q in broker.positions().items():
+    held = broker.holdings() if passive_mode else broker.positions()   # passive: instrument shares, exact
+    for t, q in held.items():
         if _whole(q) > 0:
-            broker.sell_market(t, _whole(q))
+            (broker.sell_market_exact if passive_mode else broker.sell_market)(t, _whole(q))
             st.log_order(t, "SELL", _whole(q), "MKT", status="kill" if execute else "dry-run")
     if execute:
         st.save_positions([])
@@ -130,7 +137,8 @@ def run(args, broker=None) -> int:
         st.set_meta("last_prices", json.dumps({"date": str(max(df.index[-1] for df in frames.values()).date()),
                                                "prices": {t: float(df["close"].iloc[-1]) for t, df in frames.items()}}))
     stock = [df for t, df in frames.items() if config.META.get(t, {}).get("asset_class") != "crypto"]
-    expected = expected_session(_now())
+    # Passive may run on any day (weekly/local runs): it uses the last completed session's closes.
+    expected = last_completed_session(_now()) if is_passive else expected_session(_now())
     if expected is None:
         args.hb.update(status="nothing", message="not a US session")
         return 0
@@ -166,14 +174,16 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
         args.hb.update(status="error", message=f"refused: non-paper account(s) {broker.accounts()}")
         return 4
 
+    passive_mode = args.strategy == "passive"
     if guard.kill_file_present():
-        return kill(broker, st, "KILL file present", live)
+        return kill(broker, st, "KILL file present", live, passive_mode)
     usd = broker.usd_rate()   # base ccy -> USD; strategy, guards and DB equity are USD
     equity, cash = broker.equity() * usd, broker.cash() * usd
     args.hb["equity"] = equity
-    passive_mode = args.strategy == "passive"
+    if passive_mode:   # no automatic daily-loss/drawdown kill; broker holdings are the source of truth
+        return _passive(args, broker, st, last_date, equity, cash)
     # Passive: no automatic daily-loss/drawdown kill (selling in a drawdown is what passive avoids).
-    reason = None if passive_mode else guard.check_kill(st.equity_history(), equity)
+    reason = guard.check_kill(st.equity_history(), equity)
     if reason:
         return kill(broker, st, reason, live)
 
@@ -222,9 +232,6 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     save()
     if live:
         st.log_equity(last_date, equity, cash)
-    if passive_mode:
-        return _passive(args, broker, st, frames, by_t, last_date, equity, cash, save)
-
     plan = signals.plan_day(frames, last_date, positions, equity, cash, p)
     plan, violations = guard.check_orders(plan, equity)
     for v in violations:
@@ -312,54 +319,143 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     return 0
 
 
-def _passive(args, broker, st, frames, by_t, last_date, equity, cash, save) -> int:
+def _passive_stop(args, st, msg, status="error") -> int:
+    st.log_event("ERROR", msg)
+    notify("STOP passive: " + msg)
+    args.hb.update(status=status, message=msg)
+    return 1
+
+
+def _passive(args, broker, st, last_date, equity, cash) -> int:
+    """Passive rebalance in INSTRUMENT shares (UCITS: CSPX/IBTM...; keys stay the proxy tickers).
+    Broker = source of truth for holdings. Open orders on passive tickers are cancelled and re-planned each run.
+    Two-phase: a run with sells sends only the sells; buys go on a later run (meta.passive_pending).
+    last_rebalance is set only when a forced re-plan finds nothing left to do (i.e. buys filled)."""
     live, tag, w = args.execute, "sent" if args.execute else "dry-run", args.weights
-    closes = {t: float(df["close"].iloc[-1]) for t, df in frames.items()}
+    today = last_date.date()
+    commit = (lambda k, v: st.set_meta(k, v)) if live else (lambda k, v: None)
+
+    # 1) Strategy switch guard: holdings/orders outside PASSIVE_WEIGHTS.
+    held, open_o = broker.holdings(), broker.open_orders()
+    others = sorted({t for t, q in held.items() if q and t not in w} | {t for t, _, _ in open_o if t not in w})
+    if others:
+        if os.environ.get("PASSIVE_LIQUIDATE_OTHERS", "").strip().lower() != "yes":
+            return _passive_stop(args, st, f"holdings/orders outside PASSIVE_WEIGHTS: {', '.join(others)}. "
+                                           "Close them in IBKR or set PASSIVE_LIQUIDATE_OTHERS=yes")
+        for t in others:
+            broker.cancel_all(t)
+            st.log_order(t, "ALL", 0, "CANCEL", None, tag)
+            q = _whole(held.get(t, 0))
+            if q > 0:
+                oid = broker.sell_market_exact(t, q)
+                st.log_order(t, "SELL", q, "MKT", None, tag, oid)
+                st.log_decision(last_date, t, "liquidate", f"SELL {q} (not in PASSIVE_WEIGHTS)")
+        commit("passive_pending", "liquidate")
+        if live:
+            st.set_meta("last_processed", today)
+        msg = f"{today} [passive] liquidated non-passive: {', '.join(others)}; rebalance buys next run"
+        st.log_event("WARNING", msg)
+        notify(msg + ("" if live else " (dry-run)"))
+        args.hb.update(status="ok", message=msg)
+        return 0
+
+    # 2) Stale passive orders (unfilled buys, leftover mark3/lite stops): cancel, then plan from actual holdings.
+    for t in sorted({t for t, _, _ in open_o}):
+        broker.cancel_all(t)
+        st.log_order(t, "ALL", 0, "CANCEL", None, tag)
+        st.log_decision(last_date, t, "cancel", "stale open order(s) before passive re-plan")
+
+    # 3) Quotes in instrument units (USD) and broker holdings adopted into the DB.
+    quotes = {t: broker.instrument_quote(t) for t in w}
+    if missing := [t for t, qv in quotes.items() if not qv]:
+        return _passive_stop(args, st, f"no instrument price for {', '.join(missing)}")
+    px = {t: qv[0] for t, qv in quotes.items()}
+    ccy = {t: qv[1] for t, qv in quotes.items()}
+    db = {x.ticker: x for x in st.load_positions()}
+    if {t: x.qty for t, x in db.items() if x.qty} != {t: q for t, q in held.items() if q}:
+        msg = (f"adopting broker holdings {dict(sorted(held.items()))} "
+               f"(db had {dict(sorted((t, x.qty) for t, x in db.items()))})")
+        st.log_event("WARNING", "passive: " + msg)
+        if db:
+            notify("WARN passive: " + msg)
+    if live:
+        st.save_positions([Position(t, q, db[t].entry_price if t in db else px[t],
+                                    db[t].entry_date if t in db else last_date, 0.0, 0.0) for t, q in held.items()])
+        st.log_equity(last_date, equity, cash)
+
+    # 4) Plan (forced while a rebalance is in progress).
+    pending = st.get_meta("passive_pending") or ""
     lr = st.get_meta("last_rebalance")
     lr = date.fromisoformat(lr) if lr else None
-    held, today = broker.positions(), last_date.date()
-    why = passive.needs_rebalance(closes, held, equity, w, lr, today)
-    orders = passive.plan_passive(closes, held, cash, equity, w, lr, today)
+    why = f"pending {pending}" if pending else passive.needs_rebalance(px, held, equity, w, lr, today)
+    orders = passive.plan_passive(px, held, cash, equity, w, lr, today, force=bool(pending)) if why else []
+    sells = [o for o in orders if o.side == "SELL"]
+    buys = [] if sells else [o for o in orders if o.side == "BUY"]
+    notes = []
+    if why and not orders:
+        commit("last_rebalance", today)
+        commit("passive_pending", "")
+        notes.append("rebalance complete")
     paused = guard.pause_file_present()
-    if paused and any(o.side == "BUY" for o in orders):
+    if paused and buys:
         st.log_event("INFO", "PAUSE: passive buys skipped")
-        orders = [o for o in orders if o.side == "SELL"]
-    prices = {o.ticker: round(closes[o.ticker] * 1.005, 2) if o.side == "BUY" else closes[o.ticker] for o in orders}
-    orders, violations = guard.check_passive_orders(orders, prices, equity, cash, w, passive.BAND)
+        buys = []
+    prices = {o.ticker: round(px[o.ticker] * 1.005, 2) if o.side == "BUY" else px[o.ticker] for o in sells + buys}
+    # Buys only up to the cash held in the instrument's currency (no margin, no automatic FX).
+    if buys:
+        cash_c, kept = broker.cash_usd_by_currency(), []
+        for o in buys:
+            avail = cash_c.get(ccy[o.ticker], 0.0) - passive.CASH_BUFFER * equity * (ccy[o.ticker] == "USD")
+            q = min(o.qty, _whole(max(avail, 0) / prices[o.ticker]))
+            if q * prices[o.ticker] < passive.MIN_ORDER_USD or q < 1:
+                other = {c: v for c, v in cash_c.items() if c != ccy[o.ticker] and v > passive.MIN_ORDER_USD}
+                msg = f"{o.ticker}: needs {o.qty * prices[o.ticker]:,.0f} USD in {ccy[o.ticker]}, have {avail:,.0f}"
+                if other:
+                    msg += (f"; tienes {', '.join(f'{c} ≈{v:,.0f} USD' for c, v in other.items())}: "
+                            f"convierte {'/'.join(other)}→{ccy[o.ticker]} en IBKR")
+                st.log_decision(last_date, o.ticker, "skip", msg)
+                notify("WARN passive: " + msg)
+                notes.append("buy skipped (cash)")
+                continue
+            kept.append(passive.Order(o.ticker, "BUY", q))
+            cash_c[ccy[o.ticker]] = cash_c.get(ccy[o.ticker], 0.0) - q * prices[o.ticker]
+        buys = kept
+    todo, violations = guard.check_passive_orders(sells + buys, prices, equity, cash, w, passive.BAND)
     for v in violations:
         st.log_decision(last_date, v.split(":")[0], "guard_veto", v)
-    fill_day, open_buys, done = next_session(last_date), broker.open_buy_tickers(), 0
-    for o in orders:
-        x = by_t.get(o.ticker)
+    done = 0
+    for o in todo:
         if o.side == "SELL":
-            broker.cancel_all(o.ticker)
-            oid = broker.sell_market(o.ticker, o.qty)
+            oid = broker.sell_market_exact(o.ticker, o.qty)
             st.log_order(o.ticker, "SELL", o.qty, "MKT", None, tag, oid)
-            if x is not None:
-                by_t[o.ticker] = replace(x, qty=x.qty - o.qty)
         else:
-            if contract_params(o.ticker) is None or o.ticker in open_buys:
-                st.log_decision(last_date, o.ticker, "skip", "unsupported at broker" if o.ticker not in open_buys
-                                else "open BUY already at broker")
-                continue
-            oid = broker.buy_limit(o.ticker, o.qty, prices[o.ticker])   # no stop in passive
+            oid = broker.buy_limit_exact(o.ticker, o.qty, prices[o.ticker])   # no stop in passive
             if oid is None:
                 st.log_decision(last_date, o.ticker, "skip", "contract unavailable")
                 continue
             st.log_order(o.ticker, "BUY", o.qty, "LMT", prices[o.ticker], tag, oid)
-            # Pending: next run adopts the broker's fill qty/avg cost (same path as active entries).
-            by_t[o.ticker] = Position(o.ticker, (x.qty if x else 0) + o.qty, prices[o.ticker], fill_day, 0.0, 0.0)
         st.log_decision(last_date, o.ticker, "rebalance", f"{o.side} {o.qty} ({why})")
         done += 1
-        save()
+    if orders:   # in progress until a later forced re-plan is empty (buys filled)
+        commit("passive_pending", "buys" if sells else "confirm")
+        if sells:
+            notes.append("sells now, buys next run")
     if live:
-        if done:
-            st.set_meta("last_rebalance", today)
         st.set_meta("last_processed", today)
-    cur = passive.current_weights(closes, held, equity)
+
+    # 5) Dashboard state (broker holdings only; open buys are not counted as held).
+    cur = passive.current_weights(px, held, equity)
+    sym = {t: (contract_params(t) or {}).get("symbol", t) for t in w}
+    st.set_meta("passive_state", json.dumps({
+        "date": str(today), "equity_usd": equity, "cash_usd": cash,
+        "holdings": {sym[t]: {"proxy": t, "shares": held.get(t, 0), "value_usd": held.get(t, 0) * px[t]} for t in w},
+        "targets": {sym[t]: x for t, x in w.items()}, "weights": {sym[t]: cur.get(t, 0) for t in w},
+        "drift": max((abs(cur.get(t, 0) - x) for t, x in w.items()), default=0),
+        "pending_buys": bool(st.get_meta("passive_pending")) if live else bool(orders)}))
     summary = (f"{today} [passive]{' PAUSED' if paused else ''} eq={equity:,.0f} cash={cash:,.0f} | "
-               + " ".join(f"{t} {cur.get(t, 0):.0%}/{x:.0%}" for t, x in w.items())
-               + f" | orders {done} vetoed {len(violations)}" + (f" ({why})" if why else ""))
+               + " ".join(f"{sym[t]} {cur.get(t, 0):.0%}/{x:.0%}" for t, x in w.items())
+               + f" | orders {done} vetoed {len(violations)}" + (f" ({why})" if why else "")
+               + (f" | {'; '.join(notes)}" if notes else ""))
     st.log_event("INFO", summary)
     notify(summary + ("" if live else " (dry-run)"))
     args.hb.update(status="ok", message=summary)

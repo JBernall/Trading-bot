@@ -214,6 +214,62 @@ class IBBroker:
         for t in self._open(ticker):
             self.ib.cancelOrder(t.order)
 
+    # ---- passive mode: instrument units, no proxy<->instrument qty conversion ----
+    def instrument_quote(self, ticker):
+        """(last close of the traded instrument in USD, instrument currency) or None. us mode: the proxy close."""
+        if not ucits():
+            px = self.ref_prices.get(ticker)
+            return (px, "USD") if px else None
+        c = self._contract(ticker)
+        if c is None:
+            return None
+        bars = self.ib.reqHistoricalData(c, "", "5 D", "1 day", "TRADES", True)
+        ccy = contract_params(ticker)["currency"]
+        f = self.fx(ccy)
+        if not bars or not bars[-1].close > 0 or not f:
+            notify(f"WARN {ticker}: no {c.symbol} price/FX at IB")
+            return None
+        return bars[-1].close / f, ("GBP" if ccy == "GBX" else ccy)
+
+    def holdings(self):
+        """proxy key -> instrument shares (exactly what the broker holds, no ratio)."""
+        return {proxy_of(p.contract.symbol): p.position for p in self.ib.positions() if p.position}
+
+    def open_orders(self):
+        """[(proxy key, action, orderType)] for every open order."""
+        return [(proxy_of(t.contract.symbol), t.order.action, t.order.orderType) for t in self._open()]
+
+    def cash_usd_by_currency(self):
+        """{currency: cash converted to USD} from accountValues CashBalance (skips BASE / unknown FX)."""
+        out = {}
+        for v in self.ib.accountValues():
+            if v.tag == "CashBalance" and v.currency not in ("BASE", ""):
+                f = self.fx(v.currency)
+                if f:
+                    out[v.currency] = out.get(v.currency, 0.0) + float(v.value) / f
+        return out
+
+    def buy_limit_exact(self, ticker, qty, limit_usd):
+        """DAY limit buy of exactly `qty` instrument shares; `limit_usd` converted to the instrument currency."""
+        from ib_async import LimitOrder
+        c = self._contract(ticker)
+        f = self.fx(contract_params(ticker)["currency"]) if c is not None else None
+        if c is None or not f or int(qty) < 1:
+            return None
+        return self.ib.placeOrder(c, LimitOrder("BUY", int(qty), round(limit_usd * f, 2), tif="DAY")).order.orderId
+
+    def sell_market_exact(self, ticker, qty):
+        """Market sell of exactly `qty` instrument shares (falls back to the position's own contract)."""
+        from ib_async import MarketOrder
+        c = self._contract(ticker) if contract_params(ticker) is not None else None
+        if c is None:
+            c = next((p.contract for p in self.ib.positions() if proxy_of(p.contract.symbol) == ticker), None)
+            if c is None:
+                return None
+            if not getattr(c, "exchange", ""):
+                c.exchange = "SMART"
+        return self.ib.placeOrder(c, MarketOrder("SELL", int(qty))).order.orderId
+
     def disconnect(self):
         self.ib.disconnect()
 
@@ -232,6 +288,31 @@ class PaperBroker:
         self.fills: dict[str, float] = {}
         self.accts = ["DU0000000"]
         self.ref_prices: dict[str, float] = {}
+        self.currency: dict[str, str] = {}      # ticker -> instrument currency (default USD)
+        self.ccy_cash: dict[str, float] | None = None   # {ccy: USD value}; None = all cash is USD
+        self.fill_buys = True                   # False: limit buys stay open (unfilled)
+
+    def instrument_quote(self, ticker):
+        px = self.prices.get(ticker)
+        return (px, self.currency.get(ticker, "USD")) if px else None
+
+    def holdings(self):
+        return self.positions()
+
+    def open_orders(self):
+        return [(t, "BUY", "LMT") for t in sorted(self.open_buys)] + [(t, "SELL", "STP") for t in sorted(self.stops)]
+
+    def cash_usd_by_currency(self):
+        return dict(self.ccy_cash) if self.ccy_cash is not None else {"USD": self._cash}
+
+    def buy_limit_exact(self, ticker, qty, limit_usd):
+        if not self.fill_buys:
+            self.open_buys.add(ticker)
+            return self._next("buy_limit", ticker, qty, limit_usd)
+        return self.buy_limit(ticker, qty, limit_usd)
+
+    def sell_market_exact(self, ticker, qty):
+        return self.sell_market(ticker, qty)
 
     def accounts(self):
         return self.accts

@@ -36,7 +36,7 @@ def needs_rebalance(closes, positions, equity, weights, last_rebalance, today, b
     cur = current_weights(closes, positions, equity)
     if not any(cur.get(t) for t in weights):
         return "initial"
-    if today.month == 1 and (last_rebalance is None or last_rebalance.year < today.year):
+    if last_rebalance is None or last_rebalance.year < today.year:   # first run of each calendar year
         return "annual"
     drift = max(abs(cur.get(t, 0) - weights.get(t, 0)) for t in set(cur) | set(weights))
     return f"drift {drift:.1%}" if drift > band else None
@@ -44,9 +44,10 @@ def needs_rebalance(closes, positions, equity, weights, last_rebalance, today, b
 
 def plan_passive(closes: dict[str, float], positions: dict[str, float], cash: float, equity: float,
                  weights: dict[str, float], last_rebalance: date | None, today: date,
-                 band=BAND, min_order_usd=MIN_ORDER_USD, cash_buffer=CASH_BUFFER) -> list[Order]:
-    """Orders to move to target weights (whole shares), sells first. [] when inside the band."""
-    if not needs_rebalance(closes, positions, equity, weights, last_rebalance, today, band):
+                 band=BAND, min_order_usd=MIN_ORDER_USD, cash_buffer=CASH_BUFFER, force=False) -> list[Order]:
+    """Orders to move to target weights (whole shares), sells first. [] when inside the band (unless `force`:
+    a rebalance already in progress). `closes` must be the prices of the units in `positions` (USD)."""
+    if not force and not needs_rebalance(closes, positions, equity, weights, last_rebalance, today, band):
         return []
     investable = equity * (1 - cash_buffer)
     sells, buys = [], []
