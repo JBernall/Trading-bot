@@ -93,3 +93,37 @@ def test_emergency_uses_last_benchmark_bar_on_weekend():
     pos = [Position("BTC-USD", 1, 100, spy.index[0], 90, 120)]
     plan = plan_day({"SPY": spy, "BTC-USD": btc}, sat, pos, 10_000, 9_900, P)
     assert [x.reason for x in plan.exits] == ["emergency"]
+
+
+def _held(f, stop, tp=1e9):
+    return Position("AAA", 10, 100.0, f.index[-3], stop, tp, False, 1.0)
+
+
+def test_trail_from_entry_raises_never_lowers():
+    import dataclasses
+    from bot.config import LITE
+    f = frame()
+    q = dataclasses.replace(P, trail_from_entry=True, trail_k=3.0)
+    expected = f.close.iloc[-1] * (1 - 3.0 * 0.01)
+    up = plan_day({"AAA": f}, f.index[-1], [_held(f, 50.0)], 1e5, 1e5, q).updates
+    assert len(up) == 1 and abs(up[0].stop - expected) < 1e-9 and up[0].take_profit == 1e9
+    assert plan_day({"AAA": f}, f.index[-1], [_held(f, 1e6)], 1e5, 1e5, q).updates[0].stop == 1e6
+    assert not plan_day({"AAA": f}, f.index[-1], [_held(f, 50.0)], 1e5, 1e5, P).updates   # Mark 3 unchanged
+    same_day = Position("AAA", 10, 100.0, f.index[-1], 50.0, 1e9, False, 1.0)
+    assert not plan_day({"AAA": f}, f.index[-1], [same_day], 1e5, 1e5, q).updates
+    assert LITE.trail_from_entry
+
+
+def test_lite_no_inverted_trend_exit():
+    import dataclasses
+    from bot.config import LITE
+    q = dataclasses.replace(LITE, ema_slow=5, trend_window=2, exit_trend_window=2, corr_window=5)
+    f = frame(cmf=0.3)  # bullish EMAs, positive CMF
+    assert not plan_day({"AAA": f}, f.index[-1], [_held(f, 50.0)], 1e5, 1e5, q).exits
+    # bearish EMAs/slopes with positive CMF: trend exit still fires (CMF leg skipped, not inverted)
+    b = frame(cmf=0.3, ema_fast_slope=-0.1, ema_mid_slope=-0.1)
+    b["ema_fast"] = b.close * 0.95
+    assert [e.reason for e in plan_day({"AAA": b}, b.index[-1], [_held(b, 50.0)], 1e5, 1e5, q).exits] == ["trend"]
+    # entry: negative CMF and high RSI are not vetoes under LITE
+    e = frame(cmf=-0.5, rsi=90.0)
+    assert "AAA" not in plan_day({"AAA": e}, e.index[-1], [], 1e5, 1e5, q).vetoes

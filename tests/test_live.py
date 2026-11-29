@@ -339,3 +339,14 @@ def test_ucits_crypto_and_ung_skipped(monkeypatch):
     b = ibb(ib)
     b.ref_prices = {"BTC-USD": 1.0, "UNG": 1.0}
     assert b.buy_limit("BTC-USD", 1, 1.0) is None and b.sell_market("UNG", 1) is None and ib.placed == []
+
+
+@pytest.mark.parametrize("flag", ["lite", "mark3", None])
+def test_runner_strategy_flag(setup, monkeypatch, flag):
+    from bot.config import LITE, Params
+    db, broker = setup
+    seen = []
+    orig = runner.signals.plan_day
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: (seen.append(a[-1]), orig(*a))[1])
+    runner.main(["--dry-run", "--db", db] + (["--strategy", flag] if flag else []), broker=broker)
+    assert seen == [LITE if flag == "lite" else Params()]

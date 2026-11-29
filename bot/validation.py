@@ -13,6 +13,10 @@ from bot.contracts import TRADE_COLS
 from bot.metrics import compute_stats, max_drawdown
 
 DEFAULT_GRID = {"stop_k": [1.5, 3.0], "tp1_k": [2.0, 100.0], "max_per_asset": [0.10, 0.25]}  # 8 combos
+# Lite: stop_k and trail_k move together (tuple key = zipped fields), 6 combos
+LITE_GRID = {("stop_k", "trail_k"): [(2.0, 2.0), (3.0, 3.0), (4.0, 4.0)], "trend_window": [1, 3]}
+SENS_FIELDS = {"mark3": ["cmf_min", "adx_min", "stop_k", "tp1_k", "ema_slow", "trend_window"],
+               "lite": ["stop_k", "trend_window", "ema_slow", "adx_min", "max_per_asset"]}
 
 
 def _closes(frames):
@@ -39,7 +43,13 @@ def benchmarks(frames, start=None, end=None, capital=config.INITIAL_CAPITAL) -> 
 
 
 def _grid(grid):
-    return [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
+    out = []
+    for v in itertools.product(*grid.values()):
+        d = {}
+        for k, x in zip(grid, v):
+            d.update(zip(k, x) if isinstance(k, tuple) else [(k, x)])
+        out.append(d)
+    return out
 
 
 def _day(ts):
@@ -52,7 +62,7 @@ def walk_forward(frames, p: Params, grid=None, train_years=4, test_years=1, obje
     grid = DEFAULT_GRID if grid is None else grid
     idx = _closes(frames).index
     t0, last = idx[0], idx[-1]
-    rets, trades, chosen = [], [], []
+    rets, trades, chosen, gross = [], [], [], []
     while True:
         tr_end = t0 + pd.DateOffset(years=train_years)
         te_end = tr_end + pd.DateOffset(years=test_years)
@@ -66,6 +76,9 @@ def walk_forward(frames, p: Params, grid=None, train_years=4, test_years=1, obje
                 best, best_score = combo, score
         res = backtest.run_backtest(frames, dataclasses.replace(p, **best), _day(tr_end), _day(te_end - pd.Timedelta(days=1)))
         ret = res.equity.pct_change().fillna(0.0)
+        g = res.equity.attrs.get("gross_exposure")
+        if g is not None:
+            gross.append(g)
         ret.attrs = {}   # pd.concat compares attrs; Series-valued attrs raise
         rets.append(ret)
         trades.append(res.trades)
@@ -75,7 +88,11 @@ def walk_forward(frames, p: Params, grid=None, train_years=4, test_years=1, obje
         return pd.Series(dtype=float), pd.DataFrame(columns=TRADE_COLS), chosen
     r = pd.concat(rets)
     r = r[~r.index.duplicated()]
-    return capital * (1 + r).cumprod(), pd.concat(trades, ignore_index=True), chosen
+    eq = capital * (1 + r).cumprod()
+    if gross:
+        g = pd.concat(gross)
+        eq.attrs["gross_exposure"] = g[~g.index.duplicated()]
+    return eq, pd.concat(trades, ignore_index=True), chosen
 
 
 def sensitivity(frames, p: Params, fields, pct=0.2, start=None, end=None) -> pd.DataFrame:
@@ -131,10 +148,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="skip walk-forward and sensitivity")
     ap.add_argument("--cache-dir", default="data/cache")
+    ap.add_argument("--strategy", choices=["mark3", "lite"], default="mark3")
     a = ap.parse_args(argv)
+    lite = a.strategy == "lite"
+    sfx = "_lite" if lite else ""
     from bot.data import load_prices
     from bot.indicators import add_indicators
-    p = Params()
+    p = config.LITE if lite else Params()
     frames = {t: add_indicators(df, p) for t, df in load_prices(config.TICKERS, config.START_DATE,
                                                                     cache_dir=a.cache_dir).items()}
     os.makedirs("results", exist_ok=True)
@@ -157,19 +177,23 @@ def main(argv=None):
                 "e_market_entry": backtest.run_backtest(frames, rp(p, k_strong=0.0, k_mid=0.0, k_weak=0.0))}
     vstats = {k: compute_stats(r.equity, r.trades) for k, r in variants.items()}
     vstats.update({k: stats[k] for k in ("buy_hold", "tsmom")})
-    lines = ["# Validation report", "", "## Full sample", "", _table(stats), "",
+    head = ["# Validation report" + (" — Lite" if lite else ""), ""]
+    if lite:
+        head += ["Strategy: Lite (config.LITE). For comparison, Mark 3 walk-forward OOS (results/report.md): "
+                 "Sharpe 0.557 / CAGR 2.5%.", ""]
+    lines = [*head, "## Full sample", "", _table(stats), "",
              "## Monte Carlo (trade returns bootstrapped w/ replacement, compounded, n=1000, percentiles 5/50/95)", "",
              f"- max_dd: {mc['max_dd']}", f"- final equity: {mc['final']}", "",
              "## Variants (full sample)", "", _table(vstats), "",
              "Note: variants chosen in-sample are NOT validated; only walk-forward OOS results count.", ""]
     checks = {}
     if not a.quick:
-        oos_eq, oos_tr, chosen = walk_forward(frames, p)
+        oos_eq, oos_tr, chosen = walk_forward(frames, p, LITE_GRID if lite else None)
         oos = {"oos_strategy": compute_stats(oos_eq, oos_tr)}
         if len(oos_eq):
             for k, v in benchmarks(frames, _day(oos_eq.index[0]), _day(oos_eq.index[-1])).items():
                 oos["oos_" + k] = compute_stats(v, None)
-        sens = sensitivity(frames, p, ["cmf_min", "adx_min", "stop_k", "tp1_k", "ema_slow", "trend_window"])
+        sens = sensitivity(frames, p, SENS_FIELDS[a.strategy])
         s = oos["oos_strategy"]
         base = sens["sharpe"].iloc[0]
         checks = {
@@ -186,10 +210,10 @@ def main(argv=None):
                   "```", sens.round(3).to_string(), "```", ""]
     lines += ["## Phase 1-2 criteria", ""]
     lines += [f"- {'PASS' if ok else 'FAIL'}: {k}" for k, ok in checks.items()] or ["- skipped (--quick)"]
-    with open("results/report.md", "w") as fh:
+    with open(f"results/report{sfx}.md", "w") as fh:
         fh.write("\n".join(lines) + "\n")
-    eq.to_csv("results/equity.csv", index_label="date")
-    full.trades.to_csv("results/trades.csv", index=False)
+    eq.to_csv(f"results/equity{sfx}.csv", index_label="date")
+    full.trades.to_csv(f"results/trades{sfx}.csv", index=False)
     print("\n".join(lines))
 
 

@@ -112,6 +112,7 @@ class Params:
     tp1_fraction: float = 0.5
     tp2_k: float = 2.0                # tp2 = close * (1 + tp2_k * atr_pct)
     trail_k: float = 1.5              # trailing stop = max(stop, close * (1 - trail_k * atr_pct))
+    trail_from_entry: bool = False    # Lite: trail the stop from the day after entry, not only after TP1
     overnight_rule: bool = True       # Mark 3 §5 pessimistic gap rule
     overnight_k: float = 0.8
     overnight_k_weekend: float = 0.7
@@ -127,3 +128,14 @@ class Params:
     exposure_target: float = 0.10     # leverage = exposure_target / atr_pct, capped by ladder + ESMA
 
     extra: dict = field(default_factory=dict, compare=False, hash=False)
+
+
+# Lite variant (PLAN §10 follow-up): trend entry only, no TP, wide trailing stop, more exposure.
+# Disabled rules use out-of-range thresholds; signals.py skips the CMF legs when cmf_min <= -1.
+LITE = Params(adx_for_slow_ema=0.0, cmf_min=-1.0, rsi_overbought=101.0,
+              corr_max_asset=1.01, corr_max_portfolio=1.01, exit_corr_max=1.01,
+              port_atr_pct_max=1.0, exit_rsi_overbought=101.0,
+              k_strong=0.0, k_mid=0.0, k_weak=0.0, tp1_k=100.0,
+              stop_k=3.0, trail_k=3.0, trail_from_entry=True,
+              max_per_asset=0.25, max_per_sector=0.5, max_per_region=0.6,
+              atr_pct_max=0.06, overnight_rule=False)

@@ -81,8 +81,10 @@ def _entry_veto(f, p):
     if len(f) < p.ema_slow:
         return "history"
     w = f.iloc[-p.trend_window:]
-    trend = (w.cmf > p.cmf_min) & (w.adx > p.adx_min) & (w.ema_fast > w.ema_mid) \
+    trend = (w.adx > p.adx_min) & (w.ema_fast > w.ema_mid) \
         & ((w.ema_mid > w.ema_slow) | (w.adx <= p.adx_for_slow_ema))
+    if p.cmf_min > -1:              # cmf_min <= -1 disables the CMF leg
+        trend &= w.cmf > p.cmf_min
     if p.use_slopes:
         trend &= (w.ema_fast_slope > 0) & (w.ema_mid_slope > 0)
     if not trend.all():
@@ -99,7 +101,9 @@ def _entry_veto(f, p):
 
 def _exit_reason(f, p, corr):
     w = f.iloc[-p.exit_trend_window:]
-    bear = (w.cmf < -p.cmf_min) & (w.ema_fast < w.ema_mid) & (w.adx > p.adx_min)
+    bear = (w.ema_fast < w.ema_mid) & (w.adx > p.adx_min)
+    if p.cmf_min > -1:              # else -cmf_min >= 1 would make the CMF leg always true
+        bear &= w.cmf < -p.cmf_min
     if p.use_slopes:
         bear &= (w.ema_fast_slope < 0) & (w.ema_mid_slope < 0)
     if len(w) == p.exit_trend_window and bear.all():
@@ -135,10 +139,11 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
         reason = _exit_reason(fr[t], p, _corr_with(r_held, t, [o for o in held_t if o != t]))
         if reason:
             plan.exits.append(Exit(t, held[t].qty, reason))
-        elif held[t].tp1_done:
+        elif held[t].tp1_done or (p.trail_from_entry and fr[t].index[-1] > held[t].entry_date):
             last = fr[t].iloc[-1]
             plan.updates.append(StopUpdate(t, max(held[t].stop, last.close * (1 - p.trail_k * last.atr_pct)),
-                                           last.close * (1 + p.tp2_k * last.atr_pct)))
+                                           last.close * (1 + p.tp2_k * last.atr_pct) if held[t].tp1_done
+                                           else held[t].take_profit))
     if emergency:
         return plan
 
