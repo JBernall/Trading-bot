@@ -7,16 +7,24 @@ Modes:
   (default) / --dry-run : PaperBroker seeded from the DB, nothing sent anywhere; DB gets decisions/events only.
   --execute             : IBBroker. Refused on a non-paper port (4002/7497) or non-DU account unless --i-understand-live.
 
+Env (CLI flags win): BOT_STRATEGY (mark3|lite), BOT_MODE (dry-run|execute), BOT_DB, BOT_KILL_FILE, BOT_CACHE_DIR,
+IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart).
+Heartbeat: every exit writes meta.last_run = JSON {ts,date,status,orders,equity,strategy,mode,message}
+(status ok|nothing|kill|mismatch|stale|error), also in dry-run. Equity/cash are converted from the
+account base currency (e.g. GBP) to USD via broker.usd_rate() before guards/plan_day/DB, so `equity` is USD.
+
 Exit codes: 0 ok / nothing to do (non-session day, already processed), 2 kill, 3 reconcile mismatch,
 4 live refused, 5 stale data.
-Kill switch: a file named KILL in the cwd, or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
+Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
 A breach writes the KILL file, so the bot stays stopped until a human deletes it.
 """
 import argparse
+import json
+import logging
 import math
+import os
 import sys
 from dataclasses import replace
-from pathlib import Path
 import pandas as pd
 from pandas.tseries.holiday import USFederalHolidayCalendar
 from bot import config
@@ -28,6 +36,7 @@ from bot.live.broker import PAPER_PORTS, IBBroker, PaperBroker, contract_params,
 from bot.live.state import State
 from bot import data, indicators, signals
 
+log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
 SESSION = pd.offsets.CustomBusinessDay(calendar=USFederalHolidayCalendar())
 
@@ -56,33 +65,40 @@ def kill(broker, st, reason, execute) -> int:
             st.log_order(t, "SELL", _whole(q), "MKT", status="kill" if execute else "dry-run")
     if execute:
         st.save_positions([])
-        Path(guard.KILL_FILE).write_text(f"{reason}\nDelete this file to re-enable the bot.\n")
+        guard.kill_path().write_text(f"{reason}\nDelete this file to re-enable the bot.\n")
     st.log_event("CRITICAL", f"KILL: {reason}")
     notify(f"KILL SWITCH: {reason}. All orders cancelled, positions closed. Bot stopped.")
+    st.hb.update(status="kill", message=reason)
     return 2
 
 
 def run(args, broker=None) -> int:
     p = LITE if getattr(args, "strategy", "mark3") == "lite" else Params()
     st = State(args.db)
+    st.hb = args.hb
     positions = st.load_positions()
 
     start = (pd.Timestamp.today() - pd.Timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     frames = {t: indicators.add_indicators(df, p)
-              for t, df in data.load_prices(config.TICKERS, start, force_refresh=True).items() if len(df)}
+              for t, df in data.load_prices(config.TICKERS, start, force_refresh=True,
+                                                   cache_dir=os.environ.get("BOT_CACHE_DIR", "data/cache")).items() if len(df)}
+    if frames:   # dashboard: latest proxy closes (USD), written on every run that loaded prices
+        st.set_meta("last_prices", json.dumps({"date": str(max(df.index[-1] for df in frames.values()).date()),
+                                               "prices": {t: float(df["close"].iloc[-1]) for t, df in frames.items()}}))
     stock = [df for t, df in frames.items() if config.META.get(t, {}).get("asset_class") != "crypto"]
     expected = expected_session(_now())
     if expected is None:
-        print("Not a US session today: nothing to do.")
+        args.hb.update(status="nothing", message="not a US session")
         return 0
     last_date = max((df.index[-1] for df in stock), default=None)
     if last_date is None or last_date < expected:
         msg = f"stale data: last bar {last_date and last_date.date()} but last session was {expected.date()}"
         st.log_event("ERROR", msg)
         notify("STOP: " + msg)
+        args.hb.update(status="stale", message=msg)
         return 5
     if st.get_meta("last_processed") == str(last_date.date()):
-        print(f"{last_date.date()} already processed: nothing to do.")
+        args.hb.update(status="nothing", message=f"{last_date.date()} already processed")
         return 0
     closes = {t: float(df["close"].iloc[-1]) for t, df in frames.items()}
 
@@ -103,11 +119,14 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     tag = "sent" if live else "dry-run"
     if live and not args.i_understand_live and any(not a.startswith("DU") for a in broker.accounts()):
         notify(f"STOP: non-paper account(s) {broker.accounts()}; pass --i-understand-live to override")
+        args.hb.update(status="error", message=f"refused: non-paper account(s) {broker.accounts()}")
         return 4
 
     if guard.kill_file_present():
         return kill(broker, st, "KILL file present", live)
-    equity, cash = broker.equity(), broker.cash()
+    usd = broker.usd_rate()   # base ccy -> USD; strategy, guards and DB equity are USD
+    equity, cash = broker.equity() * usd, broker.cash() * usd
+    args.hb["equity"] = equity
     reason = guard.check_kill(st.equity_history(), equity)
     if reason:
         return kill(broker, st, reason, live)
@@ -144,6 +163,7 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     if mism:
         st.log_event("ERROR", "reconcile: " + "; ".join(mism))
         notify("STOP: DB vs broker mismatch: " + "; ".join(mism))
+        args.hb.update(status="mismatch", message="; ".join(mism))
         return 3
 
     by_t = {x.ticker: x for x in positions}
@@ -236,6 +256,7 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
                f"entries {len(plan.entries)} exits {len(plan.exits)} updates {len(plan.updates)} vetoed {len(violations)}")
     st.log_event("INFO", summary)
     notify(summary + ("" if live else " (dry-run)"))
+    args.hb.update(status="ok", message=summary)
     return 0
 
 
@@ -245,18 +266,33 @@ def main(argv=None, broker=None) -> int:
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--execute", action="store_true")
     ap.add_argument("--i-understand-live", action="store_true")
-    ap.add_argument("--db", default="bot.db")
-    ap.add_argument("--strategy", choices=["mark3", "lite"], default="mark3")
+    ap.add_argument("--db", default=os.environ.get("BOT_DB", "bot.db"))
+    ap.add_argument("--strategy", choices=["mark3", "lite"], default=os.environ.get("BOT_STRATEGY", "mark3"))
     args = ap.parse_args(argv)
-    if args.execute and ib_port() not in PAPER_PORTS and not args.i_understand_live:
-        print(f"Refusing --execute on non-paper port {ib_port()} (paper: {sorted(PAPER_PORTS)}). "
-              "Pass --i-understand-live to override.", file=sys.stderr)
-        return 4
+    if not (args.dry_run or args.execute):
+        args.execute = os.environ.get("BOT_MODE", "dry-run") == "execute"
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    args.hb = {"status": "error", "orders": 0, "equity": None, "message": ""}
+    st = State(args.db)
+    n0 = st.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
     try:
+        if args.execute and ib_port() not in PAPER_PORTS and not args.i_understand_live:
+            msg = f"refused --execute on non-paper port {ib_port()} (paper: {sorted(PAPER_PORTS)})"
+            log.error(msg + "; pass --i-understand-live to override")
+            args.hb["message"] = msg
+            return 4
         return run(args, broker)
     except Exception as e:
+        args.hb.update(status="error", message=repr(e))
         notify(f"ERROR live runner: {e!r}")
         raise
+    finally:
+        now = pd.Timestamp.now(tz="UTC")
+        hb = {"ts": now.isoformat(timespec="seconds"), "date": str(now.date()), **args.hb,
+              "orders": st.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0] - n0,
+              "strategy": args.strategy, "mode": "execute" if args.execute else "dry-run"}
+        st.set_meta("last_run", json.dumps(hb))
+        log.info("last_run %s", json.dumps(hb))
 
 
 if __name__ == "__main__":

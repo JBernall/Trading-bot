@@ -1,8 +1,13 @@
 """Brokers: IBBroker (ib_async, IB Gateway/TWS) and PaperBroker (in-memory fake for --dry-run/tests)."""
+import logging
 import os
+import time
 from bot.live.alerts import notify
 
-PAPER_PORTS = {4002, 7497}   # IB Gateway paper, TWS paper
+log = logging.getLogger("bot.live")
+# IB Gateway paper, TWS paper, gnzsnz/ib-gateway container paper (socat). 4001/4003/7496 = live.
+PAPER_PORTS = {4002, 4004, 7497}
+CONNECT_DELAY = 15   # seconds between connect attempts (IB_CONNECT_RETRIES attempts, default 10)
 
 # yfinance proxy -> ib_async Stock(...) kwargs; None = unsupported (skipped with a warning).
 # IB_UNIVERSE=us (default): trade proxies as-is. IB_UNIVERSE=ucits: EU retail (PRIIPs/KID) equivalents.
@@ -42,15 +47,55 @@ class IBBroker:
     def __init__(self, host=None, port=None, client_id=None):
         from ib_async import IB
         self.ib = IB()
-        self.ib.connect(host or os.environ.get("IB_HOST", "127.0.0.1"), port or ib_port(),
-                        clientId=int(client_id if client_id is not None else os.environ.get("IB_CLIENT_ID", 0)))
-        self._contracts = {}
+        host, port = host or os.environ.get("IB_HOST", "127.0.0.1"), port or ib_port()
+        cid = int(client_id if client_id is not None else os.environ.get("IB_CLIENT_ID", 0))
+        tries = int(os.environ.get("IB_CONNECT_RETRIES", 10))
+        for i in range(1, tries + 1):   # the gateway container may still be starting
+            try:
+                self.ib.connect(host, port, clientId=cid)
+                log.info("connected to IB %s:%s clientId=%s", host, port, cid)
+                break
+            except Exception as e:
+                log.warning("IB connect %d/%d to %s:%s failed: %r", i, tries, host, port, e)
+                if i == tries:
+                    raise ConnectionError(f"IB gateway {host}:{port} unreachable after {tries} attempts") from e
+                time.sleep(CONNECT_DELAY)
+        self._contracts, self._fx = {}, {}
         self.ref_prices: dict[str, float] = {}   # proxy last closes, set by the runner
 
-    def _ratio(self, ticker):
-        """instrument price / proxy close (1.0 in us mode); None = unknown -> caller must not send."""
-        if not ucits():
+    def fx(self, ccy):
+        """Units of `ccy` per 1 USD (GBX = pence = GBP*100). None if IB has no rate -> never size."""
+        if ccy in ("USD", None):
             return 1.0
+        if ccy == "GBX":
+            g = self.fx("GBP")
+            return g and g * 100
+        if ccy not in self._fx:
+            from ib_async import Forex
+            bars = self.ib.reqHistoricalData(Forex(ccy + "USD"), "", "5 D", "1 day", "MIDPOINT", True)
+            rate = bars[-1].close if bars and bars[-1].close > 0 else None
+            if rate is None:
+                notify(f"WARN no {ccy}USD rate at IB")
+            self._fx[ccy] = rate and 1 / rate
+        return self._fx[ccy]
+
+    def _base(self):
+        return next((v.currency for v in self.ib.accountSummary()
+                     if v.tag == "NetLiquidation" and v.currency != "BASE"), "USD")
+
+    def usd_rate(self):
+        """USD per 1 unit of account base currency. Strategy/plan_day work in USD; equity()/cash() are base."""
+        f = self.fx(self._base())
+        if not f:
+            raise RuntimeError(f"no FX rate for base currency {self._base()}: refusing to size")
+        return 1 / f
+
+    def _ratio(self, ticker):
+        """(price ratio, qty ratio) instrument vs proxy; (1, 1) in us mode; None = unknown -> caller must not send.
+        price ratio = instrument close / proxy close (same currency as the instrument, stops/limits scale by it).
+        qty ratio = price ratio / FX(USD->instrument ccy): proxy notional in USD -> instrument units."""
+        if not ucits():
+            return 1.0, 1.0
         c, ref = self._contract(ticker), self.ref_prices.get(ticker)
         if c is None or not ref:
             return None
@@ -58,9 +103,11 @@ class IBBroker:
         if not bars or not bars[-1].close > 0:
             notify(f"WARN {ticker}: no {c.symbol} price at IB, order skipped")
             return None
-        # ponytail: ignores FX when instrument currency != USD (and GBX pence quotes);
-        # upgrade path = convert notional via IB FX rate. Ratio absorbs the price level only.
-        return bars[-1].close / ref
+        f = self.fx(contract_params(ticker)["currency"])
+        if not f:
+            notify(f"WARN {ticker}: no FX for {c.symbol}, order skipped")
+            return None
+        return bars[-1].close / ref, bars[-1].close / ref / f
 
     def _contract(self, ticker):
         if ticker not in self._contracts:
@@ -69,7 +116,7 @@ class IBBroker:
                 notify(f"WARN {ticker} unsupported at IB, skipped")
                 return None
             from ib_async import Stock
-            c = Stock(**params)
+            c = Stock(**{**params, "currency": "GBP" if params["currency"] == "GBX" else params["currency"]})
             self.ib.qualifyContracts(c)
             if not c.conId:
                 notify(f"WARN {ticker} could not be qualified at IB, skipped")
@@ -98,8 +145,8 @@ class IBBroker:
         for p in self.ib.positions():
             if p.position:
                 t = proxy_of(p.contract.symbol)
-                r = self._ratio(t) or 1.0
-                out[t] = (round(p.position * r), p.avgCost / r)
+                pr, qr = self._ratio(t) or (1.0, 1.0)
+                out[t] = (round(p.position * qr), p.avgCost / pr)
         return out
 
     def avg_costs(self):
@@ -111,7 +158,7 @@ class IBBroker:
         for f in self.ib.fills():
             if f.execution.side == "SLD":
                 t = proxy_of(f.contract.symbol)
-                out[t] = out.get(t, 0) + f.execution.shares * (self._ratio(t) or 1.0)
+                out[t] = out.get(t, 0) + f.execution.shares * (self._ratio(t) or (1.0, 1.0))[1]
         return out
 
     def equity(self):
@@ -129,7 +176,8 @@ class IBBroker:
         c, r = self._contract(ticker), self._ratio(ticker)
         if c is None or r is None:
             return None
-        qty, limit, stop = int(qty / r), limit * r, stop and stop * r   # proxy units -> instrument units
+        (pr, qr) = r
+        qty, limit, stop = int(qty / qr), limit * pr, stop and stop * pr   # proxy units -> instrument units
         if qty < 1:
             return None
         parent = LimitOrder("BUY", qty, round(limit, 2), tif="DAY", transmit=stop is None)
@@ -144,7 +192,7 @@ class IBBroker:
         c, r = self._contract(ticker), self._ratio(ticker)
         if c is None or r is None:
             return None
-        return self.ib.placeOrder(c, MarketOrder("SELL", round(qty / r))).order.orderId
+        return self.ib.placeOrder(c, MarketOrder("SELL", round(qty / r[1]))).order.orderId
 
     def set_stop(self, ticker, qty, stop):
         """Modify the resting stop in place; place a new one only if none exists."""
@@ -152,7 +200,7 @@ class IBBroker:
         c, r = self._contract(ticker), self._ratio(ticker)
         if c is None or r is None:
             return None
-        qty, stop = round(qty / r), stop * r
+        qty, stop = round(qty / r[1]), stop * r[0]
         for t in self._open(ticker):
             if t.order.orderType == "STP" and t.order.action == "SELL":
                 t.order.auxPrice, t.order.totalQuantity = round(stop, 2), qty
@@ -187,6 +235,9 @@ class PaperBroker:
 
     def accounts(self):
         return self.accts
+
+    def usd_rate(self):
+        return 1.0
 
     def open_buy_tickers(self):
         return set(self.open_buys)

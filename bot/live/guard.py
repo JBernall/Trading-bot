@@ -1,4 +1,5 @@
 """Hard limits independent of the strategy (PLAN.md §8). Pure functions."""
+import os
 from dataclasses import replace
 from pathlib import Path
 from bot.config import LEVERAGE_CAPS, MAX_DAILY_LOSS_KILL, MAX_DRAWDOWN_KILL, META
@@ -6,11 +7,14 @@ from bot.contracts import DayPlan
 
 MAX_ORDER_FRACTION = 0.25   # max margin per order (notional / leverage), fraction of equity
 MAX_ORDERS_PER_DAY = 10     # entries + exits; stop updates are modifications, not counted
-KILL_FILE = "KILL"
 
 
-def kill_file_present(cwd=".") -> bool:
-    return (Path(cwd) / KILL_FILE).exists()
+def kill_path() -> Path:
+    return Path(os.environ.get("BOT_KILL_FILE", "KILL"))
+
+
+def kill_file_present() -> bool:
+    return kill_path().exists()
 
 
 def check_kill(equity_history: list[float], today_equity: float) -> str | None:

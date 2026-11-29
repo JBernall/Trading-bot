@@ -101,7 +101,7 @@ def test_dry_run_does_not_persist(setup):
     con = sqlite3.connect(db)
     assert dict(con.execute("SELECT ticker, qty FROM positions")) == {"GLD": 5, "XLK": 3}
     assert con.execute("SELECT COUNT(*) FROM equity").fetchone()[0] == 0
-    assert con.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 0
+    assert [k for (k,) in con.execute("SELECT key FROM meta")] == ["last_prices", "last_run"]   # status only
     assert con.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] > 0
 
 
@@ -260,7 +260,7 @@ class FakeIB:
 
 def ibb(ib):
     b = object.__new__(IBBroker)
-    b.ib, b._contracts, b.ref_prices = ib, {}, {}
+    b.ib, b._contracts, b.ref_prices, b._fx = ib, {}, {}, {}
     return b
 
 
@@ -350,3 +350,140 @@ def test_runner_strategy_flag(setup, monkeypatch, flag):
     monkeypatch.setattr(runner.signals, "plan_day", lambda *a: (seen.append(a[-1]), orig(*a))[1])
     runner.main(["--dry-run", "--db", db] + (["--strategy", flag] if flag else []), broker=broker)
     assert seen == [LITE if flag == "lite" else Params()]
+
+
+def last_run(db):
+    import json
+    return json.loads(sqlite3.connect(db).execute("SELECT value FROM meta WHERE key='last_run'").fetchone()[0])
+
+
+def test_env_defaults(setup, monkeypatch, tmp_path):
+    db, broker = setup
+    monkeypatch.setenv("BOT_DB", db)
+    monkeypatch.setenv("BOT_STRATEGY", "lite")
+    monkeypatch.setenv("BOT_MODE", "execute")
+    monkeypatch.setenv("BOT_CACHE_DIR", "/x/cache")
+    seen = {}
+    monkeypatch.setattr(runner.data, "load_prices", lambda t, s, *a, **k: (seen.update(k), {x: frame() for x in t})[1])
+    assert runner.main([], broker=broker) == 0
+    hb = last_run(db)
+    assert hb["mode"] == "execute" and hb["strategy"] == "lite" and hb["status"] == "ok" and hb["orders"] == 3
+    assert seen["cache_dir"] == "/x/cache"
+    assert runner.main(["--dry-run", "--strategy", "mark3"], broker=broker) == 0   # flags win
+    assert last_run(db)["mode"] == "dry-run" and last_run(db)["strategy"] == "mark3"
+
+
+def test_kill_file_env(setup, monkeypatch, tmp_path):
+    db, broker = setup
+    k = tmp_path / "sub" / "STOP"
+    k.parent.mkdir()
+    k.write_text("")
+    monkeypatch.setenv("BOT_KILL_FILE", str(k))
+    assert ex(db, broker) == 2 and last_run(db)["status"] == "kill"
+
+
+def test_heartbeat_statuses(setup, monkeypatch):
+    db, broker = setup
+    broker.pos["XLK"] = 4
+    assert ex(db, broker) == 3 and last_run(db)["status"] == "mismatch"
+    broker.pos["XLK"] = 3
+    orig = runner.signals.plan_day
+    monkeypatch.setattr(runner.signals, "plan_day", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        ex(db, broker)
+    hb = last_run(db)
+    assert hb["status"] == "error" and "ZeroDivision" in hb["message"] and hb["date"]
+    monkeypatch.setattr(runner.signals, "plan_day", orig)
+    monkeypatch.setenv("IB_PORT", "4004")   # gnzsnz paper port
+    assert ex(db, broker) == 0 and last_run(db)["status"] == "ok" and last_run(db)["equity"] > 0
+    assert ex(db, broker) == 0 and last_run(db)["status"] == "nothing"
+    monkeypatch.setenv("IB_PORT", "4003")
+    assert ex(db, broker) == 4 and last_run(db)["status"] == "error"
+
+
+def test_heartbeat_stale_and_weekend(setup, monkeypatch):
+    db, broker = setup
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-09 17:00", tz="America/New_York"))
+    assert ex(db, broker) == 5 and last_run(db)["status"] == "stale"
+    monkeypatch.setattr(runner, "_now", lambda: pd.Timestamp("2026-01-10 17:00", tz="America/New_York"))
+    assert ex(db, broker) == 0 and last_run(db)["status"] == "nothing"
+
+
+def test_equity_converted_to_usd(setup, monkeypatch):
+    db, broker = setup
+    broker.usd_rate = lambda: 1.25   # GBP base
+    seen = []
+    monkeypatch.setattr(runner.signals, "plan_day", lambda f, d, pos, eq, cash, p: seen.append((eq, cash)) or DayPlan(d, "x"))
+    assert ex(db, broker) == 0
+    assert seen == [(broker.equity() * 1.25, 9_000 * 1.25)]
+
+
+def test_connect_retries_then_errors(monkeypatch):
+    import ib_async
+    from bot.live import broker as bm
+    calls = []
+
+    class BadIB:
+        def connect(self, *a, **k):
+            calls.append(1)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(ib_async, "IB", BadIB)
+    monkeypatch.setattr(bm.time, "sleep", lambda s: None)
+    monkeypatch.setenv("IB_CONNECT_RETRIES", "3")
+    with pytest.raises(ConnectionError):
+        IBBroker()
+    assert len(calls) == 3
+
+
+class FxIB(UcitsIB):
+    """bars per contract: Forex pairs by pair(), else instrument bars."""
+    def __init__(self, inst, fx, summary=()):
+        super().__init__(bars=inst)
+        self.fx, self.summary = fx, list(summary)
+
+    def reqHistoricalData(self, c, *a, **k):
+        if c.secType == "CASH":
+            r = self.fx.get(c.pair())
+            return [SimpleNamespace(close=r)] if r else []
+        return self.bars
+
+
+def test_ucits_gbx_fx_sizing(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    monkeypatch.setitem(runner.contract_params.__globals__["UCITS_MAP"], "GLD",
+                        {"symbol": "SGLN", "exchange": "LSEETF", "currency": "GBX"})
+    # SGLN 4000p, GLD $200, GBPUSD 1.25: $2000 notional = 1600 GBP = 160000p -> 40 shares; prices scale by 20
+    ib = FxIB([SimpleNamespace(close=4000.0)], {"GBPUSD": 1.25})
+    b = ibb(ib)
+    b._fx, b.ref_prices = {}, {"GLD": 200.0}
+    b.buy_limit("GLD", 10, 200.0, stop=180.0)
+    (c, parent), (_, child) = ib.placed
+    assert c.currency == "GBP" and parent.totalQuantity == 40 and parent.lmtPrice == 4000.0 and child.auxPrice == 3600.0
+
+
+def test_ucits_eur_no_fx_skips(monkeypatch):
+    monkeypatch.setenv("IB_UNIVERSE", "ucits")
+    ib = FxIB([SimpleNamespace(close=50.0)], {})
+    b = ibb(ib)
+    b._fx, b.ref_prices = {}, {"EZU": 50.0}
+    assert b.buy_limit("EZU", 10, 50.0) is None and ib.placed == []
+
+
+def test_usd_rate_from_base():
+    nl = SimpleNamespace(tag="NetLiquidation", currency="GBP", value="8000")
+    b = ibb(FxIB([], {"GBPUSD": 1.25}, summary=[nl]))
+    b._fx = {}
+    assert b.equity() == 8000 and b.usd_rate() == pytest.approx(1.25)
+    b = ibb(FxIB([], {}, summary=[nl]))
+    b._fx = {}
+    with pytest.raises(RuntimeError):
+        b.usd_rate()
+
+
+def test_last_prices_written_dry_run(setup):
+    import json
+    db, _ = setup
+    assert runner.main(["--db", db]) == 0
+    lp = json.loads(sqlite3.connect(db).execute("SELECT value FROM meta WHERE key='last_prices'").fetchone()[0])
+    assert lp == {"date": str(DATES[-1].date()), "prices": {"SPY": 100.0, "GLD": 100.0, "XLK": 100.0}}
