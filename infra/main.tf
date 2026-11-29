@@ -28,22 +28,25 @@ data "aws_vpc" "default" {
   default = true
 }
 
+# Instance and data volume are pinned to one AZ so a replaced instance can always re-attach the volume.
+data "aws_subnet" "pinned" {
+  vpc_id            = data.aws_vpc.default.id
+  availability_zone = var.availability_zone
+  default_for_az    = true
+}
+
 data "aws_ssm_parameter" "ami" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${var.arch}"
 }
 
-# ---------- Secrets (placeholders; set real values with `aws ssm put-parameter --overwrite`) ----------
-resource "aws_ssm_parameter" "secret" {
-  for_each = toset(local.secret_names)
-  name     = "/trading-bot/${each.key}"
-  type     = "SecureString"
-  value    = "CHANGE_ME"
-  lifecycle {
-    ignore_changes = [value]
-  }
-}
+# ---------- Secrets ----------
+# SSM parameters /trading-bot/* are NOT managed by Terraform (their values would end up in the state file).
+# Create them with the AWS CLI: `terraform output set_secret_commands` (see docs/deploy.md).
 
-# ---------- IAM: SSM Session Manager + read /trading-bot/* only ----------
+# ---------- IAM: SSM Session Manager + read /trading-bot/* ----------
+# NOTE: AmazonSSMManagedInstanceCore itself allows ssm:GetParameter(s) on all parameters, and the
+# kms:Decrypt grant below covers any SecureString using the aws/ssm key. The role can therefore read
+# every parameter in this account/region: keep this bot in a dedicated account (see docs/deploy.md).
 resource "aws_iam_role" "bot" {
   name = "trading-bot-instance"
   assume_role_policy = jsonencode({
@@ -90,6 +93,13 @@ resource "aws_security_group" "bot" {
   description = "Trading bot: no ingress unless a public domain is configured"
   vpc_id      = data.aws_vpc.default.id
 
+  lifecycle {
+    precondition {
+      condition     = !local.public || (length(var.allowed_cidrs) > 0 && (var.allow_world || !contains(var.allowed_cidrs, "0.0.0.0/0")))
+      error_message = "domain is set: allowed_cidrs is required (e.g. [\"203.0.113.4/32\"]); 0.0.0.0/0 needs allow_world = true."
+    }
+  }
+
   dynamic "ingress" {
     for_each = local.public ? [80, 443] : []
     content {
@@ -115,6 +125,7 @@ resource "aws_instance" "bot" {
   instance_type          = local.instance_type
   iam_instance_profile   = aws_iam_instance_profile.bot.name
   vpc_security_group_ids = [aws_security_group.bot.id]
+  subnet_id              = data.aws_subnet.pinned.id
   # Public IP needed for egress in the default VPC (no NAT); SG still blocks ingress.
   associate_public_ip_address = true
 
@@ -138,7 +149,6 @@ resource "aws_instance" "bot" {
     bot_strategy = var.bot_strategy
     trading_mode = var.trading_mode
     ib_universe  = var.ib_universe
-    secret_names = local.secret_names
   })
   user_data_replace_on_change = true
 
@@ -150,17 +160,23 @@ resource "aws_instance" "bot" {
 }
 
 resource "aws_ebs_volume" "data" {
-  availability_zone = aws_instance.bot.availability_zone
+  availability_zone = var.availability_zone
   size              = 10
   type              = "gp3"
   encrypted         = true
   tags              = { Name = "trading-bot-data", Snapshot = "daily" }
+
+  lifecycle {
+    prevent_destroy = true # holds bot.db; `terraform destroy` fails until you remove this (docs/deploy.md)
+  }
 }
 
 resource "aws_volume_attachment" "data" {
   device_name = "/dev/sdf"
   volume_id   = aws_ebs_volume.data.id
   instance_id = aws_instance.bot.id
+  # stop the instance before detaching so the filesystem is unmounted cleanly on replacement
+  stop_instance_before_detaching = true
 }
 
 resource "aws_eip" "bot" {

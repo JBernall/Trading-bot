@@ -16,6 +16,6 @@ output "shell_command" {
 
 output "set_secret_commands" {
   value = [for k in local.secret_names :
-    "aws ssm put-parameter --overwrite --type SecureString --region ${var.region} --name /trading-bot/${k} --value 'REPLACE_ME'"
+    " aws ssm put-parameter --overwrite --type SecureString --region ${var.region} --name /trading-bot/${k} --value 'REPLACE_ME'"
   ]
 }

@@ -148,7 +148,7 @@ def test_expected_session_and_fill_day():
     assert runner.expected_session(ny("2026-01-07 17:00")) == pd.Timestamp("2026-01-07")
     assert runner.expected_session(ny("2026-01-07 10:00")) == pd.Timestamp("2026-01-06")
     assert runner.expected_session(ny("2026-01-01 17:00")) is None             # New Year holiday
-    assert pd.Timestamp("2026-07-02") + runner.SESSION == pd.Timestamp("2026-07-06")   # Jul 3 observed
+    assert runner.next_session("2026-07-02") == pd.Timestamp("2026-07-06")   # Jul 3 observed
 
 
 def test_idempotent_rerun(setup):

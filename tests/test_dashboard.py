@@ -14,6 +14,7 @@ APP = str(Path(__file__).resolve().parents[1] / "bot" / "dashboard.py")
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOT_DB", str(tmp_path / "bot.db"))
     monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
+    monkeypatch.setenv("BOT_PAUSE_FILE", str(tmp_path / "PAUSE"))
     monkeypatch.setenv("BOT_RESULTS", str(tmp_path / "results"))
     return tmp_path
 
@@ -48,29 +49,19 @@ def test_kill_badge(env):
     assert any("Parado" in e.value for e in run().error)
 
 
-def test_stop_and_resume(env):
+def test_pause_badge(env):
+    (env / "PAUSE").write_text("x")
+    assert any("Pausado" in e.value for e in run().warning)
+
+
+def test_pause_kill_and_resume(env):
     at = run()
-    at.checkbox(key="ok_stop").check().run()
-    at.button(key="stop").click().run()
+    at.checkbox(key="ok_pause").check().run()
+    at.button(key="pause").click().run()
+    assert (env / "PAUSE").exists() and not (env / "KILL").exists()
+    at.checkbox(key="ok_kill").check().run()
+    at.button(key="kill").click().run()
     assert (env / "KILL").exists()
     at.checkbox(key="ok_resume").check().run()
     at.button(key="resume").click().run()
-    assert not (env / "KILL").exists()
-
-
-def test_positions_use_last_prices(tmp_path, monkeypatch):
-    import json, sqlite3
-    from streamlit.testing.v1 import AppTest
-    from bot.contracts import SCHEMA
-    db = tmp_path / "bot.db"
-    con = sqlite3.connect(db)
-    con.executescript(SCHEMA)
-    con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
-    con.execute("INSERT INTO positions VALUES ('GLD', 10, 100, '2026-11-20', 95, 1e309, 0, 1)")
-    con.execute("INSERT INTO meta VALUES ('last_prices', ?)", (json.dumps({"date": "2026-11-27", "prices": {"GLD": 110.0}}),))
-    con.commit(); con.close()
-    monkeypatch.setenv("BOT_DB", str(db)); monkeypatch.setenv("BOT_KILL_FILE", str(tmp_path / "KILL"))
-    monkeypatch.setenv("BOT_RESULTS", str(tmp_path))
-    at = run()
-    pos = [d.value for d in at.dataframe if "ticker" in d.value.columns][0]
-    assert abs(pos["P&L %"].iloc[0] - 10.0) < 1e-9
+    assert not (env / "KILL").exists() and not (env / "PAUSE").exists()

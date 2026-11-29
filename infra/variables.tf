@@ -35,10 +35,22 @@ variable "domain" {
   default     = ""
 }
 
+variable "availability_zone" {
+  description = "AZ for the instance and the data volume (must stay fixed: the EBS volume cannot move AZ)."
+  type        = string
+  default     = "eu-west-2a"
+}
+
 variable "allowed_cidrs" {
-  description = "CIDRs allowed to reach 80/443 when domain is set."
+  description = "CIDRs allowed to reach 80/443. Required when domain is set (no default)."
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  default     = []
+}
+
+variable "allow_world" {
+  description = "Set true to allow allowed_cidrs to contain 0.0.0.0/0 (dashboard reachable from anywhere, behind basic auth)."
+  type        = bool
+  default     = false
 }
 
 variable "alert_email" {
@@ -48,8 +60,13 @@ variable "alert_email" {
 }
 
 variable "bot_mode" {
-  type    = string
-  default = "dry-run"
+  description = "dry-run (simulated PaperBroker, never talks to IB) or execute (sends orders to the gateway)."
+  type        = string
+  default     = "dry-run"
+  validation {
+    condition     = contains(["dry-run", "execute"], var.bot_mode)
+    error_message = "bot_mode must be dry-run or execute (live trading is TRADING_MODE=live + BOT_ALLOW_LIVE=yes)."
+  }
 }
 
 variable "bot_strategy" {
@@ -61,6 +78,10 @@ variable "trading_mode" {
   description = "IBKR trading mode: paper or live."
   type        = string
   default     = "paper"
+  validation {
+    condition     = contains(["paper", "live"], var.trading_mode)
+    error_message = "trading_mode must be paper or live."
+  }
 }
 
 variable "ib_universe" {

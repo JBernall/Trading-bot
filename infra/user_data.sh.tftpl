@@ -1,9 +1,12 @@
 #!/bin/bash
 # Rendered by Terraform. $${...} escapes are shell variables; $${} without escape are Terraform.
-set -euxo pipefail
-exec > >(tee -a /var/log/trading-bot-init.log) 2>&1
+# Re-runnable. NO `set -x`: secrets must never reach the init log, cloud-init-output.log or the console.
+set -euo pipefail
+umask 077
+LOG=/var/log/trading-bot-init.log
+touch "$LOG" && chmod 600 "$LOG"
+exec > >(tee -a "$LOG") 2>&1
 
-REGION="${region}"
 APP=/opt/trading-bot
 DATA=/srv/botdata
 
@@ -13,7 +16,7 @@ ARCH=$(uname -m)
 mkdir -p /usr/local/lib/docker/cli-plugins
 curl -fsSL "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-$${ARCH}" \
   -o /usr/local/lib/docker/cli-plugins/docker-compose
-chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose
 systemctl enable --now docker
 
 # --- data volume (/dev/sdf -> nvme symlink on Nitro; wait for attachment) ---
@@ -22,63 +25,66 @@ DEV=$(readlink -f /dev/sdf)
 if ! blkid "$DEV" >/dev/null 2>&1; then mkfs.xfs "$DEV"; fi
 mkdir -p "$DATA"
 UUID=$(blkid -s UUID -o value "$DEV")
+# nofail keeps the box bootable (SSM access) if the volume is missing; the service refuses to start
+# without the mount + marker (RequiresMountsFor + refresh-secrets.sh).
 grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $DATA xfs defaults,nofail 0 2" >> /etc/fstab
-mount -a
+systemctl daemon-reload
+mountpoint -q "$DATA" || mount "$DATA"
+mountpoint -q "$DATA" && touch "$DATA/.mounted"
 
 # --- code ---
 if [ ! -d "$APP/.git" ]; then
   git clone --branch "${repo_ref}" "${repo_url}" "$APP"
 fi
+install -d -m 755 "$APP/bin"
+install -m 700 -o root -g root "$APP/deploy/refresh-secrets.sh" "$APP/bin/refresh-secrets.sh"
 
-# --- .env (non-secret config + secrets from SSM Parameter Store) ---
-umask 077
-ENV_TMP=$(mktemp)
-cat > "$ENV_TMP" <<'EOF'
+# --- config: non-secret, kept outside the repo; edit app.env then `systemctl restart trading-bot` ---
+install -d -m 700 /etc/trading-bot
+cat > /etc/trading-bot/config.env <<'EOF'
+REGION=${region}
+PUBLIC=${domain != "" ? "yes" : "no"}
+EOF
+if [ ! -f /etc/trading-bot/app.env ]; then
+  cat > /etc/trading-bot/app.env <<'EOF'
 BOT_MODE=${bot_mode}
 BOT_STRATEGY=${bot_strategy}
 TRADING_MODE=${trading_mode}
+IB_PORT=${trading_mode == "live" ? "4003" : "4004"}
+BOT_ALLOW_LIVE=no
 IB_UNIVERSE=${ib_universe}
 DOMAIN=${domain}
 TZ=Europe/London
 BOTDATA_DIR=/srv/botdata
+#HEALTHCHECK_URL=https://hc-ping.com/<uuid>
 EOF
-ssm() { aws ssm get-parameter --region "$REGION" --with-decryption --name "/trading-bot/$1" --query Parameter.Value --output text; }
-%{ for name in secret_names ~}
-%{ if name != "TWS_PASSWORD" ~}
-echo "${name}=$(ssm ${name})" >> "$ENV_TMP"
-%{ endif ~}
-%{ endfor ~}
-install -m 600 -o root -g root "$ENV_TMP" "$APP/.env"
-rm -f "$ENV_TMP"
+fi
+chmod 600 /etc/trading-bot/*.env
 
-# TWS password goes to the docker secret file the compose expects (not .env); containers run as uid 1000.
-mkdir -p "$APP/secrets"
-ssm TWS_PASSWORD | tr -d '\n' > "$APP/secrets/tws_password.txt"
-chown -R 1000:1000 "$APP/secrets" "$DATA"
-chmod 700 "$APP/secrets"; chmod 600 "$APP/secrets/tws_password.txt"
-
-# --- systemd unit: compose up on boot ---
-PROFILE=""
-%{ if domain != "" ~}
-PROFILE="--profile public"
-%{ endif ~}
-cat > /etc/systemd/system/trading-bot.service <<EOF
+# --- systemd unit: every start re-reads SSM, then (re)creates the containers ---
+cat > /etc/systemd/system/trading-bot.service <<'EOF'
 [Unit]
 Description=Trading bot (docker compose)
 Requires=docker.service
-After=docker.service network-online.target srv-botdata.mount
+After=docker.service network-online.target
 Wants=network-online.target
+RequiresMountsFor=/srv/botdata
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=$APP
-ExecStart=/usr/bin/docker compose $PROFILE up -d --build
-ExecStop=/usr/bin/docker compose $PROFILE down
+WorkingDirectory=/opt/trading-bot
+ExecStartPre=/opt/trading-bot/bin/refresh-secrets.sh
+ExecStart=/usr/bin/docker compose ${domain != "" ? "--profile public " : ""}up -d --build --force-recreate --remove-orphans
+# `down` on stop/shutdown: containers never auto-restart at boot before the volume is mounted.
+ExecStop=/usr/bin/docker compose ${domain != "" ? "--profile public " : ""}down
 TimeoutStartSec=900
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now trading-bot.service
+systemctl enable trading-bot.service
+# restart (not just start) so a re-run of this script applies new config; a refusal (CHANGE_ME secrets)
+# is logged by refresh-secrets.sh and must not fail provisioning.
+systemctl restart trading-bot.service || echo "trading-bot not started yet: set the SSM secrets, then: sudo systemctl restart trading-bot"
