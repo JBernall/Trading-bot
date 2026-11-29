@@ -163,7 +163,7 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
             elif _avg_pair_corr(r) > p.corr_max_portfolio:
                 veto = "corr_portfolio"
         last = fr[t].iloc[-1]
-        ck = _ck(corr, last.atr_pct, last.adx) if veto is None else 0.0
+        ck = (_ck(corr, last.atr_pct, last.adx) if p.use_ck else 1.0) if veto is None else 0.0
         if veto is None and ck <= 0:
             veto = "ck"
         if veto:
@@ -198,7 +198,7 @@ def plan_day(frames: dict[str, pd.DataFrame], date: pd.Timestamp, positions: lis
             plan.vetoes[t] = "price"
             continue
         stop = limit * (1 - p.stop_k * last.atr_pct)
-        tp = limit * (1 + p.tp1_k * last.atr_pct)
+        tp = float("inf") if p.tp1_k == float("inf") else limit * (1 + p.tp1_k * last.atr_pct)  # inf*0 = nan
         lev = _leverage(last.atr_pct, t, p)
         margin = budget / k * ck if plan.mode == "conservative" else budget * ck / sum_ck
         notional = min(margin * lev, p.max_per_asset * equity)

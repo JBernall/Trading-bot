@@ -124,18 +124,19 @@ class Params:
     breadth_off: float = 0.40
     breadth_on_days: int = 3
     breadth_off_days: int = 2
+    use_ck: bool = True               # False: Ck=1 for every candidate (no Ck sizing, no Ck veto)
     leverage_enabled: bool = False    # Phase 0: no leverage until Phase 4
     exposure_target: float = 0.10     # leverage = exposure_target / atr_pct, capped by ladder + ESMA
 
     extra: dict = field(default_factory=dict, compare=False, hash=False)
 
 
-# Lite variant (PLAN §10 follow-up): trend entry only, no TP, wide trailing stop, more exposure.
+# Lite variant (PLAN §10 follow-up): trend entry only, no TP (tp1_k=inf never fires), no Ck, wide trailing stop, more exposure.
 # Disabled rules use out-of-range thresholds; signals.py skips the CMF legs when cmf_min <= -1.
 LITE = Params(adx_for_slow_ema=0.0, cmf_min=-1.0, rsi_overbought=101.0,
               corr_max_asset=1.01, corr_max_portfolio=1.01, exit_corr_max=1.01,
               port_atr_pct_max=1.0, exit_rsi_overbought=101.0,
-              k_strong=0.0, k_mid=0.0, k_weak=0.0, tp1_k=100.0,
+              k_strong=0.0, k_mid=0.0, k_weak=0.0, tp1_k=float("inf"), use_ck=False,
               stop_k=3.0, trail_k=3.0, trail_from_entry=True,
               max_per_asset=0.25, max_per_sector=0.5, max_per_region=0.6,
               atr_pct_max=0.06, overnight_rule=False)
