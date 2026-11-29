@@ -120,6 +120,37 @@ def main():
     ax.legend(frameon=False)
     fig.tight_layout(); fig.savefig(os.path.join(a.out, "e_trade_returns.png")); plt.close(fig)
 
+    fig_blend(a.results, a.out)
+
+
+def fig_blend(results, out):
+    """(f) 60/40 + trend v2 L/S blends (daily rebalanced), from equity_trend_v2.csv. Full sample, in-sample config."""
+    f = os.path.join(results, "equity_trend_v2.csv")
+    if not os.path.exists(f):
+        print("skip f_blend: no equity_trend_v2.csv"); return
+    e = pd.read_csv(f, index_col="Date", parse_dates=True)
+    r = e[["strategy", "60_40_ES_ZN (price-only)"]].pct_change().fillna(0)
+    t, b = r["strategy"], r["60_40_ES_ZN (price-only)"]
+    tv = t * (b.std() / t.std())  # vol-matched (in-sample scalar)
+    blends = {"100 % 60/40 (solo precio)": b, "100 % tendencia L/S": t,
+              "70/30 60/40 + tendencia": 0.7 * b + 0.3 * t, "50/50 vol-igualada": 0.5 * b + 0.5 * tv}
+    cols = ["#7a7a7a", "#e07a22", "#1f6f8b", "#5b8c3a"]
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6.4), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+    for (k, x), c in zip(blends.items(), cols):
+        eq = (1 + x).cumprod() * 100_000
+        dd = eq / eq.cummax() - 1
+        ax1.plot(eq.index, eq, color=c, lw=1.3, label=k)
+        ax2.plot(dd.index, dd * 100, color=c, lw=1.1)
+        yrs = len(x) / 252
+        print(f"blend {k}: CAGR={(eq.iloc[-1] / 1e5) ** (1 / yrs) - 1:.3f} vol={x.std() * 252 ** .5:.3f} "
+              f"maxDD={dd.min():.3f}")
+    ax1.set_yscale("log"); ax1.set_ylabel("Capital (USD, log)")
+    ax1.set_title(f"60/40 + tendencia v2 L/S, rebalanceo diario, {e.index[0].year}–{e.index[-1].year}\n"
+                  "(muestra completa, dentro de muestra; bono solo precio)")
+    ax1.legend(frameon=False, fontsize=8)
+    ax2.set_ylabel("Caída desde máx. (%)")
+    fig.tight_layout(); fig.savefig(os.path.join(out, "f_blend.png")); plt.close(fig)
+
 
 if __name__ == "__main__":
     main()
