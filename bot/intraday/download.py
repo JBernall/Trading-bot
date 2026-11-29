@@ -89,8 +89,8 @@ def alpaca_bars(symbol, interval, start, end, feed="iex", urlopen=urllib.request
     if not key or not secret:
         raise SystemExit("Faltan ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY en el entorno")
     headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
-    params = {"timeframe": ALPACA_TF[interval], "start": start.tz_convert("UTC").isoformat().replace("+00:00", "Z"),
-              "end": end.tz_convert("UTC").isoformat().replace("+00:00", "Z"), "limit": 10000,
+    rfc = lambda ts: ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")   # Alpaca rejects fractional seconds
+    params = {"timeframe": ALPACA_TF[interval], "start": rfc(start), "end": rfc(end), "limit": 10000,
               "adjustment": "all", "feed": feed}
     rows, token = [], None
     while True:
