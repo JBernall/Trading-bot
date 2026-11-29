@@ -15,6 +15,7 @@ except Exception:  # dashboard must run even if bot package can't import
 
 DB = os.environ.get("BOT_DB", "bot.db")
 KILL = os.environ.get("BOT_KILL_FILE", "KILL")
+PAUSE = os.environ.get("BOT_PAUSE_FILE", "PAUSE")
 RESULTS = os.environ.get("BOT_RESULTS", "results")
 
 st.set_page_config(page_title="Trading bot", page_icon="📈", layout="wide")
@@ -69,7 +70,9 @@ def ago(ts):
 
 def status(lr):
     if os.path.exists(KILL):
-        return "🔴 Parado", "error"
+        return "🔴 Parado — cierre total (vende todo en la próxima ejecución)", "error"
+    if os.path.exists(PAUSE):
+        return "⏸️ Pausado — sin nuevas entradas (sigue gestionando salidas y stops)", "warning"
     if not lr:
         return "⚪ Sin ejecuciones todavía", "info"
     try:  # older than 2 business days -> stale
@@ -90,14 +93,25 @@ with st.sidebar:
     lr0 = last_run()
     st.write(f"**Estrategia:** {os.environ.get('BOT_STRATEGY') or lr0.get('strategy', '—')}")
     st.write(f"**Modo:** {os.environ.get('BOT_MODE') or lr0.get('mode', '—')}")
-    if os.path.exists(KILL):
+    if os.path.exists(KILL) or os.path.exists(PAUSE):
         if st.checkbox("Confirmo reanudar", key="ok_resume") and st.button("▶️ Reanudar", key="resume"):
-            os.remove(KILL)
+            for f in (KILL, PAUSE):
+                if os.path.exists(f):
+                    os.remove(f)
             st.rerun()
-    elif st.checkbox("Confirmo parar el bot", key="ok_stop") and st.button("🛑 Parar bot", key="stop"):
-        with open(KILL, "w") as f:
-            f.write(datetime.now().isoformat())
-        st.rerun()
+    if not os.path.exists(KILL):
+        if not os.path.exists(PAUSE) and st.checkbox("Confirmo pausar", key="ok_pause") \
+                and st.button("⏸️ Pausar (sin nuevas entradas)", key="pause"):
+            with open(PAUSE, "w") as f:
+                f.write(datetime.now().isoformat())
+            st.rerun()
+        st.divider()
+        if st.checkbox("Entiendo que en la PRÓXIMA ejecución (22:30 Londres) el bot cancelará todas las órdenes "
+                       "y VENDERÁ A MERCADO todas las posiciones, y no volverá a operar hasta reanudar.",
+                       key="ok_kill") and st.button("🛑 Cerrar todo y parar", key="kill", type="primary"):
+            with open(KILL, "w") as f:
+                f.write(f"{datetime.now().isoformat()} dashboard\nDelete this file to re-enable the bot.\n")
+            st.rerun()
 
 
 # ---------------- Panel en vivo ----------------

@@ -7,7 +7,7 @@ ARG SUPERCRONIC_SHA256_AMD64=cc232108374e8e2b537045f2d5eaa1229f619db314c3ba6a14d
 ARG SUPERCRONIC_SHA256_ARM64=4ae22576a78223d8ccdf5f3b3660a5cbb5288416bf0ca96afc4a36d195932b94
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PYTHONPATH=/app \
-    TZ=Europe/London BOT_DB=/data/bot.db BOT_KILL_FILE=/data/KILL
+    TZ=Europe/London BOT_DB=/data/bot.db BOT_KILL_FILE=/data/KILL BOT_PAUSE_FILE=/data/PAUSE
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/* \

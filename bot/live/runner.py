@@ -7,14 +7,19 @@ Modes:
   (default) / --dry-run : PaperBroker seeded from the DB, nothing sent anywhere; DB gets decisions/events only.
   --execute             : IBBroker. Refused on a non-paper port (4002/7497) or non-DU account unless --i-understand-live.
 
-Env (CLI flags win): BOT_STRATEGY (mark3|lite), BOT_MODE (dry-run|execute), BOT_DB, BOT_KILL_FILE, BOT_CACHE_DIR,
-IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart).
+Env (CLI flags win): BOT_STRATEGY (mark3|lite), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
+BOT_PAUSE_FILE, BOT_CACHE_DIR, IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart),
+TRADING_MODE (paper|live; live + a paper IB_PORT is refused), BOT_ALLOW_LIVE=yes (same as --i-understand-live),
+HEALTHCHECK_URL (GET after a healthy run; failures ignored).
+Live trading = BOT_MODE=execute + TRADING_MODE=live + IB_PORT=4003 + BOT_ALLOW_LIVE=yes.
+Any refusal (bad args/env, live not allowed) still writes the heartbeat and notifies.
 Heartbeat: every exit writes meta.last_run = JSON {ts,date,status,orders,equity,strategy,mode,message}
 (status ok|nothing|kill|mismatch|stale|error), also in dry-run. Equity/cash are converted from the
 account base currency (e.g. GBP) to USD via broker.usd_rate() before guards/plan_day/DB, so `equity` is USD.
 
 Exit codes: 0 ok / nothing to do (non-session day, already processed), 2 kill, 3 reconcile mismatch,
 4 live refused, 5 stale data.
+Pause: the file $BOT_PAUSE_FILE (default ./PAUSE) -> no new entries; exits, stops and TP still managed.
 Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
 A breach writes the KILL file, so the bot stays stopped until a human deletes it.
 """
@@ -24,9 +29,11 @@ import logging
 import math
 import os
 import sys
+import urllib.request
 from dataclasses import replace
+from functools import lru_cache
+import exchange_calendars as xcals
 import pandas as pd
-from pandas.tseries.holiday import USFederalHolidayCalendar
 from bot import config
 from bot.config import Params, LITE
 from bot.contracts import Position
@@ -38,7 +45,26 @@ from bot import data, indicators, signals
 
 log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
-SESSION = pd.offsets.CustomBusinessDay(calendar=USFederalHolidayCalendar())
+
+
+@lru_cache(maxsize=1)
+def _xnys():
+    return xcals.get_calendar("XNYS", start="2000-01-01")
+
+
+def is_session(day) -> bool:
+    return bool(_xnys().is_session(pd.Timestamp(day).normalize()))
+
+
+def next_session(day) -> pd.Timestamp:
+    return pd.Timestamp(_xnys().date_to_session(pd.Timestamp(day).normalize(), "next") if not is_session(day)
+                        else _xnys().next_session(pd.Timestamp(day).normalize())).tz_localize(None)
+
+
+def prev_session(day) -> pd.Timestamp:
+    d = pd.Timestamp(day).normalize()
+    return pd.Timestamp(_xnys().previous_session(d) if is_session(d)
+                        else _xnys().date_to_session(d, "previous")).tz_localize(None)
 
 
 def _now() -> pd.Timestamp:
@@ -46,11 +72,16 @@ def _now() -> pd.Timestamp:
 
 
 def expected_session(now: pd.Timestamp) -> pd.Timestamp | None:
-    """Most recent completed US session, or None if today is not a session (weekend/holiday)."""
+    """Most recent completed NYSE session, or None if today is not a session (weekend/holiday)."""
     today = pd.Timestamp(now.date())
-    if not SESSION.is_on_offset(today):
+    if not is_session(today):
         return None
-    return today if now.hour >= 16 else today - SESSION
+    return today if now.hour >= 16 else prev_session(today)
+
+
+def last_completed_session(now: pd.Timestamp) -> pd.Timestamp:
+    """Latest NYSE session whose close has passed (also on weekends/holidays)."""
+    return expected_session(now) or prev_session(pd.Timestamp(now.date()))
 
 
 def _whole(q) -> int:
@@ -118,7 +149,7 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     live = args.execute
     tag = "sent" if live else "dry-run"
     if live and not args.i_understand_live and any(not a.startswith("DU") for a in broker.accounts()):
-        notify(f"STOP: non-paper account(s) {broker.accounts()}; pass --i-understand-live to override")
+        notify(f"STOP: non-paper account(s) {broker.accounts()}; set BOT_ALLOW_LIVE=yes (or --i-understand-live) to override")
         args.hb.update(status="error", message=f"refused: non-paper account(s) {broker.accounts()}")
         return 4
 
@@ -229,9 +260,12 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
         by_t[u.ticker] = replace(x, stop=u.stop, take_profit=u.take_profit)
         save()
 
-    fill_day = last_date + SESSION
+    fill_day = next_session(last_date)
     open_buys = broker.open_buy_tickers()
-    for e in plan.entries:
+    paused = guard.pause_file_present()
+    if paused and plan.entries:
+        st.log_event("INFO", f"PAUSE: {len(plan.entries)} new entr(y/ies) skipped")
+    for e in [] if paused else plan.entries:
         q = _whole(e.qty)
         if contract_params(e.ticker) is None:
             st.log_decision(last_date, e.ticker, "skip", "unsupported at broker")
@@ -252,7 +286,7 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
 
     if live:
         st.set_meta("last_processed", last_date.date())
-    summary = (f"{last_date.date()} [{plan.mode}] eq={equity:,.0f} cash={cash:,.0f} | "
+    summary = (f"{last_date.date()} [{plan.mode}]{' PAUSED' if paused else ''} eq={equity:,.0f} cash={cash:,.0f} | "
                f"entries {len(plan.entries)} exits {len(plan.exits)} updates {len(plan.updates)} vetoed {len(violations)}")
     st.log_event("INFO", summary)
     notify(summary + ("" if live else " (dry-run)"))
@@ -260,39 +294,87 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
     return 0
 
 
+def _healthcheck() -> None:
+    url = os.environ.get("HEALTHCHECK_URL", "").strip()
+    if not url:
+        return
+    try:
+        urllib.request.urlopen(url, timeout=10).close()
+    except Exception as e:  # never break the run
+        log.warning("healthcheck ping failed: %r", e)
+
+
+class _ArgError(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _ArgError(message)
+
+
+def _refuse(args, msg) -> int:
+    log.error(msg)
+    notify(f"STOP: {msg}")
+    args.hb.update(status="error", message=f"refused: {msg}")
+    return 4
+
+
 def main(argv=None, broker=None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m bot.live.runner")
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    ap = _Parser(prog="python -m bot.live.runner")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--execute", action="store_true")
     ap.add_argument("--i-understand-live", action="store_true")
     ap.add_argument("--db", default=os.environ.get("BOT_DB", "bot.db"))
-    ap.add_argument("--strategy", choices=["mark3", "lite"], default=os.environ.get("BOT_STRATEGY", "mark3"))
-    args = ap.parse_args(argv)
+    ap.add_argument("--strategy", default=os.environ.get("BOT_STRATEGY", "mark3"))
+    hb = {"status": "error", "orders": 0, "equity": None, "message": ""}
+    try:
+        args, err = ap.parse_args(argv), None
+    except _ArgError as e:   # still write a heartbeat to the default DB
+        args, err = argparse.Namespace(db=os.environ.get("BOT_DB", "bot.db"), dry_run=False, execute=False,
+                                       i_understand_live=False, strategy=os.environ.get("BOT_STRATEGY", "?")), str(e)
+    args.hb = hb
+    mode = os.environ.get("BOT_MODE", "dry-run").strip()
     if not (args.dry_run or args.execute):
-        args.execute = os.environ.get("BOT_MODE", "dry-run") == "execute"
-    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    args.hb = {"status": "error", "orders": 0, "equity": None, "message": ""}
+        args.execute = mode == "execute"
     st = State(args.db)
     n0 = st.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    rc = 1
     try:
-        if args.execute and ib_port() not in PAPER_PORTS and not args.i_understand_live:
-            msg = f"refused --execute on non-paper port {ib_port()} (paper: {sorted(PAPER_PORTS)})"
-            log.error(msg + "; pass --i-understand-live to override")
-            args.hb["message"] = msg
-            return 4
-        return run(args, broker)
+        if err:
+            rc = _refuse(args, f"bad arguments: {err}")
+        elif args.strategy not in ("mark3", "lite"):
+            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be mark3|lite, got {args.strategy!r}")
+        elif not (args.dry_run or args.execute) and mode != "dry-run":
+            rc = _refuse(args, f"BOT_MODE must be dry-run|execute, got {mode!r} "
+                               "(live = BOT_MODE=execute + TRADING_MODE=live + IB_PORT=4003 + BOT_ALLOW_LIVE=yes)")
+        else:
+            allow_live = args.i_understand_live or os.environ.get("BOT_ALLOW_LIVE", "").strip().lower() == "yes"
+            args.i_understand_live = allow_live
+            tmode = os.environ.get("TRADING_MODE", "paper").strip().lower()
+            if args.execute and tmode == "live" and ib_port() in PAPER_PORTS:
+                rc = _refuse(args, f"TRADING_MODE=live but IB_PORT={ib_port()} is a paper port (live: 4003)")
+            elif args.execute and ib_port() not in PAPER_PORTS and not allow_live:
+                rc = _refuse(args, f"--execute on non-paper port {ib_port()} (paper: {sorted(PAPER_PORTS)}); "
+                                   "set BOT_ALLOW_LIVE=yes to trade live")
+            else:
+                rc = run(args, broker)
+        if rc == 0 and hb.get("status") in ("ok", "nothing"):
+            _healthcheck()
+        return rc
     except Exception as e:
-        args.hb.update(status="error", message=repr(e))
+        hb.update(status="error", message=repr(e))
         notify(f"ERROR live runner: {e!r}")
         raise
     finally:
         now = pd.Timestamp.now(tz="UTC")
-        hb = {"ts": now.isoformat(timespec="seconds"), "date": str(now.date()), **args.hb,
-              "orders": st.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0] - n0,
-              "strategy": args.strategy, "mode": "execute" if args.execute else "dry-run"}
-        st.set_meta("last_run", json.dumps(hb))
-        log.info("last_run %s", json.dumps(hb))
+        out = {"ts": now.isoformat(timespec="seconds"), "date": str(now.date()), **hb,
+               "orders": st.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0] - n0,
+               "strategy": args.strategy, "mode": "execute" if args.execute else "dry-run"}
+        st.set_meta("last_run", json.dumps(out))
+        log.info("last_run %s", json.dumps(out))
 
 
 if __name__ == "__main__":

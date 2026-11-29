@@ -17,6 +17,15 @@ def kill_file_present() -> bool:
     return kill_path().exists()
 
 
+def pause_path() -> Path:
+    return Path(os.environ.get("BOT_PAUSE_FILE", "PAUSE"))
+
+
+def pause_file_present() -> bool:
+    """PAUSE = no new entries; exits/stops keep being managed (unlike KILL, which flattens)."""
+    return pause_path().exists()
+
+
 def check_kill(equity_history: list[float], today_equity: float) -> str | None:
     if equity_history:
         prev, peak = equity_history[-1], max(max(equity_history), today_equity)

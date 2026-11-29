@@ -1,9 +1,16 @@
 name: trading-bot
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-app: &app
   build: .
   image: trading-bot:latest
   restart: unless-stopped
+  logging: *logging
   env_file:
     - path: .env
       required: false
@@ -11,10 +18,14 @@ x-app: &app
     TZ: Europe/London
     BOT_DB: /data/bot.db
     BOT_KILL_FILE: /data/KILL
+    BOT_PAUSE_FILE: /data/PAUSE
     BOT_CACHE_DIR: /data/cache
     BOT_RESULTS: /data/results
     BOT_STRATEGY: ${BOT_STRATEGY:-lite}
     BOT_MODE: ${BOT_MODE:-dry-run}
+    TRADING_MODE: ${TRADING_MODE:-paper}
+    BOT_ALLOW_LIVE: ${BOT_ALLOW_LIVE:-no}
+    HEALTHCHECK_URL: ${HEALTHCHECK_URL:-}
     IB_HOST: ib-gateway
     IB_PORT: ${IB_PORT:-4004}
     IB_CLIENT_ID: ${IB_CLIENT_ID:-1}
@@ -32,6 +43,7 @@ services:
   ib-gateway:
     image: ghcr.io/gnzsnz/ib-gateway:stable
     restart: unless-stopped
+    logging: *logging
     environment:
       TWS_USERID: ${TWS_USERID:?set TWS_USERID in .env}
       TWS_PASSWORD_FILE: /run/secrets/tws_password
@@ -66,6 +78,7 @@ services:
     image: caddy:2
     profiles: [public]
     restart: unless-stopped
+    logging: *logging
     environment:
       DOMAIN: ${DOMAIN:-localhost}
       DASH_USER: ${DASH_USER:-admin}

@@ -1,4 +1,8 @@
 # Run by supercronic in the `bot` container (TZ=Europe/London).
-# 22:30 London on weekdays = after the US close.
+# Mode/strategy/live switches come from env (BOT_MODE, BOT_STRATEGY, TRADING_MODE, IB_PORT, BOT_ALLOW_LIVE);
+# the runner validates them and records any refusal in meta.last_run + Telegram.
 CRON_TZ=Europe/London
-30 22 * * 1-5 cd /data && python -m bot.live.runner --${BOT_MODE:-dry-run} --strategy ${BOT_STRATEGY:-lite} --db ${BOT_DB:-/data/bot.db}
+# 22:30 London on weekdays = after the US close (NYSE holidays are detected by the runner).
+30 22 * * 1-5 cd /data && python -m bot.live.runner
+# 23:30 dead-man check: alerts if the run above did not complete cleanly.
+30 23 * * 1-5 cd /data && python -m bot.live.watchdog
