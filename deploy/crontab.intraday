@@ -2,7 +2,8 @@
 # Does nothing unless INTRADAY_ENABLED=yes; skips non-NYSE sessions; handles half-days (flat 12:55 ET).
 CRON_TZ=America/New_York
 25 9 * * 1-5 cd /data && python -m bot.intraday.live
-# Safety net with its own client id (IB_CLIENT_ID_INTRADAY_FLAT): cancel all orders + flatten any position of the configured instrument (CFD by conId).
+# Safety net: connects with the runner's client id (IB_CLIENT_ID_INTRADAY; only the placing id can cancel), retrying every 15 s
+# until 15:59/12:59 ET while the runner is still connected; then IB_CLIENT_ID_INTRADAY_FLAT + reqGlobalCancel + flatten (CRITICAL).
 # 12:57 only acts on half-days and 15:57 on any session (calendar check inside the command).
 57 12 * * 1-5 cd /data && python -m bot.intraday.live --flatten-only
 57 15 * * 1-5 cd /data && python -m bot.intraday.live --flatten-only
