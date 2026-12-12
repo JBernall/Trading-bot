@@ -6,7 +6,7 @@ Modes:
   --execute             : IBBroker. Refused on a non-paper port (paper: 4002/4004/7497) or non-DU account
                           unless --i-understand-live / BOT_ALLOW_LIVE=yes.
 
-Env (CLI flags win): BOT_STRATEGY (ai|passive|mark3|lite; default ai), PASSIVE_WEIGHTS (default SPY:0.6,IEF:0.4), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
+Env (CLI flags win): BOT_STRATEGY (ai|passive|voltarget|mark3|lite; default ai), PASSIVE_WEIGHTS (default SPY:0.6,IEF:0.4), BOT_MODE (dry-run|execute only), BOT_DB, BOT_KILL_FILE,
 BOT_PAUSE_FILE, BOT_CACHE_DIR, IB_HOST/IB_PORT/IB_CLIENT_ID/IB_UNIVERSE, IB_CONNECT_RETRIES (15 s apart),
 TRADING_MODE (paper|live; live + a paper IB_PORT is refused), BOT_ALLOW_LIVE=yes (same as --i-understand-live),
 HEALTHCHECK_URL (GET after a healthy run; failures ignored).
@@ -29,6 +29,11 @@ run, buys next run (meta.passive_pending); buys only up to cash in the instrumen
 meta.last_rebalance is set once a re-plan finds nothing left (buys filled); meta.passive_state feeds the dashboard.
 Runs on non-session days use the last completed session. No automatic daily-loss/drawdown kill (KILL file still
 flattens at the next run); PAUSE = no buys.
+Voltarget (BOT_STRATEGY=voltarget): same passive path (two-phase, broker truth, whole shares), but targets are dynamic:
+on a rebalance day (bot.voltarget.is_rebalance_day) L = target_leverage(QQQ closes) -> weights QQQ/TQQQ (VOLTARGET_MAX_LEV
+caps L); other days nothing unless a rebalance is pending (stored weights reused if the decision is < 7 days old).
+Drawdown kill at VOLTARGET_KILL_DD (default 0.40); --execute needs VOLTARGET_MAX_LEV set.
+Not enough history -> no orders. meta.voltarget_last = JSON {date, leverage, weights}.
 Kill switch: the file $BOT_KILL_FILE (default ./KILL), or a daily-loss / drawdown breach -> cancel all, close all, notify, exit 2.
 A breach writes the KILL file, so the bot stays stopped until a human deletes it.
 """
@@ -51,7 +56,7 @@ from bot.live import guard
 from bot.live.alerts import notify
 from bot.live.broker import PAPER_PORTS, IBBroker, PaperBroker, contract_params, ib_port
 from bot.live.state import State
-from bot import ai, data, indicators, passive, signals
+from bot import ai, data, indicators, passive, signals, voltarget
 
 log = logging.getLogger("bot.live")
 LOOKBACK_DAYS = 400
@@ -122,7 +127,7 @@ def run(args, broker=None) -> int:
     st = State(args.db)
     st.hb = args.hb
     positions = st.load_positions()
-    is_passive = getattr(args, "strategy", "") == "passive"
+    is_passive = getattr(args, "strategy", "") in ("passive", "voltarget")
     tickers = list(args.weights) if is_passive else config.TICKERS
 
     start = (pd.Timestamp.today() - pd.Timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
@@ -153,6 +158,9 @@ def run(args, broker=None) -> int:
         args.hb.update(status="nothing", message=f"{last_date.date()} already processed")
         return 0
     closes = {t: float(df["close"].iloc[-1]) for t, df in frames.items()}
+    if "QQQ" in frames:   # voltarget: daily closes up to the last completed session
+        args.vt_closes = [float(x) for x in frames["QQQ"]["close"]]
+        args.vt_qqq_last = frames["QQQ"].index[-1]
 
     if broker is None:
         broker = IBBroker() if args.execute else PaperBroker(
@@ -174,12 +182,17 @@ def _trade(args, broker, st, p, frames, positions, last_date) -> int:
         args.hb.update(status="error", message=f"refused: non-paper account(s) {broker.accounts()}")
         return 4
 
-    passive_mode = args.strategy == "passive"
+    passive_mode = args.strategy in ("passive", "voltarget")
     if guard.kill_file_present():
         return kill(broker, st, "KILL file present", live, passive_mode)
     usd = broker.usd_rate()   # base ccy -> USD; strategy, guards and DB equity are USD
     equity, cash = broker.equity() * usd, broker.cash() * usd
     args.hb["equity"] = equity
+    if args.strategy == "voltarget":   # product can be 3x: drawdown kill from the equity peak
+        peak = max([*st.equity_history(), equity])
+        dd, lim = equity / peak - 1 if peak > 0 else 0.0, float(os.environ.get("VOLTARGET_KILL_DD", "0.40"))
+        if dd <= -lim:
+            return kill(broker, st, f"voltarget drawdown {dd:.2%} breaches -{lim:.0%}", live, True)
     if passive_mode:   # no automatic daily-loss/drawdown kill; broker holdings are the source of truth
         return _passive(args, broker, st, last_date, equity, cash)
     # Passive: no automatic daily-loss/drawdown kill (selling in a drawdown is what passive avoids).
@@ -345,6 +358,13 @@ def _passive(args, broker, st, last_date, equity, cash) -> int:
     today = last_date.date()
     commit = (lambda k, v: st.set_meta(k, v)) if live else (lambda k, v: None)
 
+    if args.strategy == "voltarget" and getattr(args, "vt_qqq_last", None) != last_date:
+        msg = f"QQQ last bar {getattr(args, 'vt_qqq_last', None)} != last session {last_date.date()}; no orders"
+        st.log_event("ERROR", msg)
+        notify("STOP voltarget: " + msg)
+        args.hb.update(status="stale", message=msg)
+        return 5
+
     # 1) Strategy switch guard: holdings/orders outside PASSIVE_WEIGHTS.
     held, open_o = broker.holdings(), broker.open_orders()
     others = sorted({t for t, q in held.items() if q and t not in w} | {t for t, _, _ in open_o if t not in w})
@@ -397,8 +417,40 @@ def _passive(args, broker, st, last_date, equity, cash) -> int:
     pending = st.get_meta("passive_pending") or ""
     lr = st.get_meta("last_rebalance")
     lr = date.fromisoformat(lr) if lr else None
-    why = f"pending {pending}" if pending else passive.needs_rebalance(px, held, equity, w, lr, today)
-    orders = passive.plan_passive(px, held, cash, equity, w, lr, today, force=bool(pending)) if why else []
+    force = bool(pending)
+    if args.strategy == "voltarget":
+        vl = json.loads(st.get_meta("voltarget_last") or "{}")
+        ld = date.fromisoformat(vl["date"]) if vl.get("date") else None   # last leverage DECISION (not the fills)
+        rb_day = voltarget.is_rebalance_day(today, ld, next_session(today).date())
+        why = None
+        if rb_day:   # always re-decide: the new decision replaces any pending one
+            lev = voltarget.target_leverage(getattr(args, "vt_closes", []))
+            if lev is None:
+                msg = f"{today} [voltarget] not enough QQQ history; no orders"
+                st.log_event("INFO", msg)
+                notify(msg + ("" if live else " (dry-run)"))
+                args.hb.update(status="ok", message=msg)
+                return 0
+            vw = voltarget.weights(lev)
+            w = {**w, **vw}
+            commit("voltarget_last", json.dumps({"date": str(today), "leverage": lev, "weights": vw}))
+            st.log_decision(last_date, voltarget.ONE_X, "voltarget", f"L={lev:.2f} weights={vw}")
+            why, force = f"voltarget L={lev:.2f}", True
+        elif pending and vl.get("weights") and ld and (today - ld).days < 7:   # finish with the weights decided
+            w = {**w, **vl["weights"]}
+            why = f"pending {pending}"
+        elif pending:
+            commit("passive_pending", "")
+            msg = f"voltarget: stale pending rebalance dropped (last decision {ld}); waiting for next rebalance day"
+            st.log_event("WARNING", msg)
+            notify(msg + ("" if live else " (dry-run)"))
+            pending = force = ""
+        if not live:
+            vt_note = (f"dry-run: {today} {'IS' if rb_day else 'is NOT'} a rebalance day (last decision {ld}); "
+                       "proxy prices, UCITS share counts not meaningful")
+    else:
+        why = f"pending {pending}" if pending else passive.needs_rebalance(px, held, equity, w, lr, today)
+    orders = passive.plan_passive(px, held, cash, equity, w, lr, today, force=force) if why else []
     sells = [o for o in orders if o.side == "SELL"]
     buys = [] if sells else [o for o in orders if o.side == "BUY"]
     notes = []
@@ -450,6 +502,8 @@ def _passive(args, broker, st, last_date, equity, cash) -> int:
         commit("passive_pending", "buys" if sells else "confirm")
         if sells:
             notes.append("sells now, buys next run")
+    if not live and args.strategy == "voltarget":
+        notes.append(vt_note)
     if live:
         st.set_meta("last_processed", today)
 
@@ -462,7 +516,7 @@ def _passive(args, broker, st, last_date, equity, cash) -> int:
         "targets": {sym[t]: x for t, x in w.items()}, "weights": {sym[t]: cur.get(t, 0) for t in w},
         "drift": max((abs(cur.get(t, 0) - x) for t, x in w.items()), default=0),
         "pending_buys": bool(st.get_meta("passive_pending")) if live else bool(orders)}))
-    summary = (f"{today} [passive]{' PAUSED' if paused else ''} eq={equity:,.0f} cash={cash:,.0f} | "
+    summary = (f"{today} [{args.strategy}]{' PAUSED' if paused else ''} eq={equity:,.0f} cash={cash:,.0f} | "
                + " ".join(f"{sym[t]} {cur.get(t, 0):.0%}/{x:.0%}" for t, x in w.items())
                + f" | orders {done} vetoed {len(violations)}" + (f" ({why})" if why else "")
                + (f" | {'; '.join(notes)}" if notes else ""))
@@ -499,6 +553,15 @@ def _weights_ok(args) -> bool:
         return False
 
 
+def _voltarget_ok(args) -> bool:
+    try:
+        voltarget.max_lev()
+    except ValueError:
+        return False
+    args.weights = {voltarget.ONE_X: 0.0, voltarget.THREE_X: 0.0}   # tickers to load/guard; targets are dynamic
+    return True
+
+
 def _refuse(args, msg) -> int:
     log.error(msg)
     notify(f"STOP: {msg}")
@@ -531,8 +594,12 @@ def main(argv=None, broker=None) -> int:
     try:
         if err:
             rc = _refuse(args, f"bad arguments: {err}")
-        elif args.strategy not in ("ai", "passive", "mark3", "lite"):
-            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be ai|passive|mark3|lite, got {args.strategy!r}")
+        elif args.strategy not in ("ai", "passive", "voltarget", "mark3", "lite"):
+            rc = _refuse(args, f"BOT_STRATEGY/--strategy must be ai|passive|voltarget|mark3|lite, got {args.strategy!r}")
+        elif args.strategy == "voltarget" and not _voltarget_ok(args):
+            rc = _refuse(args, f"bad VOLTARGET_MAX_LEV {os.environ.get('VOLTARGET_MAX_LEV')!r}")
+        elif args.strategy == "voltarget" and args.execute and "VOLTARGET_MAX_LEV" not in os.environ:
+            rc = _refuse(args, "voltarget --execute requires VOLTARGET_MAX_LEV set explicitly (leverage cap is a conscious choice)")
         elif args.strategy == "passive" and not _weights_ok(args):
             rc = _refuse(args, f"bad PASSIVE_WEIGHTS {os.environ.get('PASSIVE_WEIGHTS')!r}")
         elif not (args.dry_run or args.execute) and mode != "dry-run":

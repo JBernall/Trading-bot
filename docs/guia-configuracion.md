@@ -590,3 +590,15 @@ aws ssm delete-parameter --region eu-west-2 --name /trading-bot/TELEGRAM_CHAT_ID
 (y `/trading-bot/DASH_PASS_HASH` si lo creaste).
 
 6. Las copias (snapshots) **siguen existiendo y cobrándose** (céntimos al mes). Bórralas en la consola EC2 → *Snapshots* cuando ya no las quieras. Revoca también el token de GitHub y la clave de acceso de AWS si no los vas a usar.
+
+## Voltarget (volatilidad objetivo Nasdaq-100)
+
+`BOT_STRATEGY=voltarget` reutiliza el camino pasivo (ventas→compras en dos fases, IBKR manda, acciones enteras, kill por drawdown solo vía `VOLTARGET_KILL_DD`, dry-run por defecto). Cada semana (`bot.voltarget.is_rebalance_day`) calcula L = min(tope, 20 % / vol anualizada 20 d de QQQ) y reparte entre QQQ (1x) y TQQQ (3x) con w1 + 3·w3 = L; si L < 1 el resto queda en efectivo. Sin historial suficiente no opera. `VOLTARGET_MAX_LEV` (0–3, defecto 3) limita L; un valor inválido hace que el runner se niegue a arrancar. El último L y pesos quedan en `meta.voltarget_last`.
+
+- Cadencia: se decide en la última sesión de la semana ISO (viernes, o jueves si el viernes es festivo), anclada en la fecha de la última DECISIÓN (`meta.voltarget_last.date`), no de los fills. En día de rebalanceo siempre se recalcula L (sustituye a un rebalanceo pendiente); un pendiente de >= 7 días se descarta con un evento. Si la última barra de QQQ no es la última sesión completada, no opera.
+- Kill por drawdown: `VOLTARGET_KILL_DD` (defecto 0.40, fracción desde el máximo de equity) liquida y crea el fichero KILL. Con `--execute` el runner se niega si `VOLTARGET_MAX_LEV` no está definida explícitamente.
+- `--dry-run` NO verifica los contratos QQQ3/CNDX (usa un broker simulado) y usa precios proxy, así que las cantidades de las líneas UCITS no son representativas; el resumen indica si hoy es día de rebalanceo según `voltarget_last`. Antes de cualquier `--execute` en paper, comprueba a mano en TWS/IB que QQQ3 resuelve a "WisdomTree NASDAQ 100 3x Daily Leveraged", línea USD en LSE (LQQ3 es la línea GBX), y que la cuenta tiene permiso de productos complejos/apalancados.
+- Limitaciones heredadas de passive: los límites de compra sobre el cierre previo de LSE pueden no ejecutarse (el rebalanceo sigue pendiente y se reintenta); las posiciones se emparejan solo por símbolo (no mantengas otra línea QQQ3/CNDX de otro mercado en la misma cuenta).
+- Prueba: `BOT_STRATEGY=voltarget .venv/bin/python -m bot.live.runner --dry-run` (PaperBroker simulado, no envía nada).
+- Con `IB_UNIVERSE=ucits`, TQQQ → QQQ3 (LSE, USD): **contrato SIN verificar** en IB; compruébalo con un dry-run en la cuenta paper antes de `--execute`. Los ETP apalancados pueden requerir el permiso de productos complejos de IBKR.
+- Es beta del Nasdaq con freno de volatilidad, no una ventaja validada.

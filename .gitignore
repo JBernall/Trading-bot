@@ -14,3 +14,4 @@ infra/terraform.tfvars
 data/
 .env.*
 !.env.example
+.DS_Store

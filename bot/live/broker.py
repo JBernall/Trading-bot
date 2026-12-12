@@ -23,6 +23,11 @@ UCITS_MAP: dict[str, dict | None] = {
     **{k: {"symbol": v, "exchange": "LSEETF", "currency": "USD"} for k, v in _LSE.items()},
     "EZU": {"symbol": "SXRT", "exchange": "IBIS2", "currency": "EUR"},
     "EWG": {"symbol": "EXS1", "exchange": "IBIS2", "currency": "EUR"},
+    # UNVERIFIED: WisdomTree NASDAQ 100 3x Daily Leveraged (voltarget 3x leg). Exchange/currency/primary exchange NOT
+    # checked against IB. --dry-run does NOT verify QQQ3/CNDX (simulated broker): by hand in TWS check it resolves to
+    # 'WisdomTree NASDAQ 100 3x Daily Leveraged', USD line on LSE (LQQ3 is the GBX line), and that the account has
+    # the complex/leveraged products permission. Holdings are matched by symbol only (no other exchange's QQQ3/CNDX).
+    "TQQQ": {"symbol": "QQQ3", "exchange": "LSEETF", "currency": "USD"},
     "UNG": None, "DBA": None, "BTC-USD": None, "ETH-USD": None}
 REVERSE = {v["symbol"]: k for k, v in UCITS_MAP.items() if v}
 
